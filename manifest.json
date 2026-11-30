@@ -1,0 +1,2 @@
+{ "id": "./", "name": "Shivara GarmentFlow", "short_name": "GarmentFlow", "description": "Har Adda Ka Hisaab, Har Piece Par Control", "start_url": "./", "scope": "./", "display": "standalone", "orientation": "portrait", "background_color": "#14213D", "theme_color": "#14213D",
+  "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" }, { "src": "icons/product.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }, { "src": "icons/product-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }] }
