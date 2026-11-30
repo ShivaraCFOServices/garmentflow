@@ -116,7 +116,7 @@ window.API = (function () {
     return navigator.serviceWorker.ready.then(function (reg) { return reg.pushManager.getSubscription(); }).then(function (s) { if (!s) return; var ep = s.endpoint; return s.unsubscribe().then(function () { return call('push.unsubscribe', { endpoint: ep }).catch(function () { }); }); });
   }
   function boot_(d) {
-    state.user = d.user; state.settings = d.settings || {}; state.profile = d.profile || {}; state.licence = d.licence || {};
+    state.user = d.user; state.settings = d.settings || {}; state.profile = d.profile || {}; state.licence = d.licence || {}; if (d.words) state.words = d.words;
     ls('user', JSON.stringify(d.user)); ls('settings', JSON.stringify(state.settings)); ls('profile', JSON.stringify(state.profile));
     if (d.user && d.user.lang) ls('lang', d.user.lang);
     swNote();

@@ -234,3 +234,19 @@ table.tbl .r{text-align:right}
 .qlbl svg{width:22mm;height:22mm;flex-shrink:0}.labels.thermal.big .qlbl svg{width:40mm;height:40mm}
 .qlbl .tx{font-size:8.5px;line-height:1.25;min-width:0}.qlbl .tx b{font-size:11.5px;display:block}
 .acts2{flex-wrap:wrap;gap:8px}.acts2 .btn{flex:0 0 auto;width:auto;padding:0 12px}
+
+/* ---- Shortcut ki patti (sirf computer par) ---- */
+#keys-panel{display:none;position:fixed;top:0;right:0;bottom:0;width:196px;background:#fff;border-left:1px solid var(--line);flex-direction:column;overflow-y:auto;z-index:30;padding:8px 6px 16px;font-size:12px}
+#keys-panel .kp-h{display:flex;justify-content:space-between;align-items:center;font-weight:800;font-size:13px;padding:4px 6px 6px}
+#keys-panel .kp-h button{border:0;background:none;font-size:18px;line-height:1;color:var(--mute);cursor:pointer}
+#keys-panel .kp-g{font-size:10px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;color:var(--mute);padding:10px 6px 4px}
+#keys-panel .kp-r{display:flex;gap:6px;align-items:center;width:100%;text-align:left;border:0;background:none;padding:5px 6px;border-radius:8px;cursor:pointer;font-size:12px;color:var(--ink)}
+#keys-panel .kp-r:hover{background:var(--soft,#f2f2f2)}
+#keys-panel .kp-r b{flex:0 0 52px;font-family:ui-monospace,monospace;font-size:11px;background:var(--soft,#f2f2f2);border:1px solid var(--line);border-radius:6px;padding:2px 4px;text-align:center}
+#keys-tab{display:none;position:fixed;right:0;top:40%;z-index:30;border:1px solid var(--line);border-right:0;background:#fff;border-radius:10px 0 0 10px;padding:8px 6px;font-size:18px;cursor:pointer}
+@media(min-width:1100px) and (hover:hover){
+  body.haskeys{--kw:196px;--kl:max(0px,calc((100vw - var(--kw) - 1100px) / 2))}
+  body.haskeys .app{margin:0 0 0 var(--kl);max-width:min(1100px,calc(100vw - var(--kw)))}
+  body.haskeys .tabbar,body.haskeys .footbar{left:var(--kl);transform:none;max-width:min(1100px,calc(100vw - var(--kw)))}
+}
+@media print{#keys-panel,#keys-tab{display:none!important}}

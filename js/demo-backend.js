@@ -116,7 +116,7 @@ function prop_(k) { try { return PropertiesService.getScriptProperties().getProp
 var Db = (function () {
   var ss_ = null, ssId_ = '', memo_ = {};
   var CACHE_TTL = 600;
-  var CACHED = { Settings: 1, Profile: 1, Users: 1, Parties: 1, Processes: 1, GarmentTypes: 1, Designs: 1, RateCards: 1, Items: 1, Ledgers: 1 };
+  var CACHED = { Settings: 1, Profile: 1, Users: 1, Parties: 1, Processes: 1, GarmentTypes: 1, Designs: 1, RateCards: 1, Items: 1, Ledgers: 1, PeriodLocks: 1, DocHidden: 1, PushSubs: 1 };
 
   function ss() {
     if (ss_) return ss_;
@@ -127,7 +127,21 @@ var Db = (function () {
     ssId_ = ss_.getId();
     return ss_;
   }
-  function setSpreadsheet(s) { ss_ = s; ssId_ = s ? s.getId() : ''; memo_ = {}; }
+  // ---- data version (har dukaan ka apna): koi bhi write ise badal deta hai, isliye padhne wali screen ka cache (Fast, Code.gs) kabhi purana nahi hota ----
+  var dirty_ = {}, NOBUMP = { Sessions: 1, AuditLog: 1, Notifications: 1, Outbox: 1, PushSubs: 1, DocMeta: 1, ExportLog: 1, TelegramMap: 1, Commands: 1 };
+  function newVer_() { return Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36); }
+  function bump_(id) { try { CacheService.getScriptCache().put('gfver_' + String(id).slice(-12), newVer_(), 21600); } catch (e) { } }
+  function version() { if (!ssId_) ss(); var c = CacheService.getScriptCache(), k = 'gfver_' + ssId_.slice(-12), v = c.get(k); if (!v) { v = newVer_(); try { c.put(k, v, 21600); } catch (e) { } } return v; }
+  /** Request ke aakhir mein: jis jis sheet mein likha gaya us par naya version. */
+  function flushDirty() { Object.keys(dirty_).forEach(bump_); dirty_ = {}; }
+  /** Har write yahan se guzarta hai: request ka pehla write turant naya version lagata hai. */
+  function w_(name) {
+    if (typeof __WRITES !== 'undefined') __WRITES.push(name);      // test hook
+    if (NOBUMP[name]) return;
+    if (!ssId_) ss();
+    if (!dirty_[ssId_]) { dirty_[ssId_] = 1; bump_(ssId_); }
+  }
+  function setSpreadsheet(s) { flushDirty(); ss_ = s; ssId_ = s ? s.getId() : ''; memo_ = {}; }
   function withSpreadsheet(s, fn) {
     var p = ss_, pid = ssId_, pm = memo_;
     ss_ = s; ssId_ = s.getId(); memo_ = {};
@@ -161,6 +175,7 @@ var Db = (function () {
     var rows = null;
     if (CACHED[name]) { var c = CacheService.getScriptCache().get(cacheKey_(name)); if (c) { try { rows = JSON.parse(c); } catch (e) { rows = null; } } }
     if (!rows) {
+      if (typeof __READS !== 'undefined') __READS.push(name);      // test hook: asli sheet read ki ginti
       var sh = sheet(name), last = sh.getLastRow(); rows = [];
       if (last > 1) { var vals = sh.getRange(2, 1, last - 1, headers(name).length).getValues(); for (var i = 0; i < vals.length; i++) { var o = rowToObj_(name, vals[i]); o._row = i + 2; rows.push(o); } }
       if (CACHED[name]) { try { CacheService.getScriptCache().put(cacheKey_(name), JSON.stringify(rows), CACHE_TTL); } catch (e) { /* >100KB */ } }
@@ -170,10 +185,18 @@ var Db = (function () {
     return rows;
   }
   function invalidate(name) { delete memo_[name]; delete histMemo_[name]; try { CacheService.getScriptCache().remove(cacheKey_(name)); } catch (e) { } }
-  function clearCache() { memo_ = {}; try { CacheService.getScriptCache().removeAll(Object.keys(SCHEMA).map(function (n) { return cacheKey_(n); })); } catch (e) { } }
+  function clearCache() { w_('*'); memo_ = {}; try { CacheService.getScriptCache().removeAll(Object.keys(SCHEMA).map(function (n) { return cacheKey_(n); })); } catch (e) { } }
   function count(name) { return Math.max(0, sheet(name).getLastRow() - 1); }
   function findOne(name, key, value) { var rows = all(name); for (var i = 0; i < rows.length; i++) if (String(rows[i][key]) === String(value)) return rows[i]; return null; }
   function byId(name, id) { return findOne(name, 'id', id); }
+  /** Bade tab mein ek record dhoondhna bina poora tab padhe: sirf wo ek column padha jaata hai, phir mili hui ek row. (Commands jaisa tab jisme har row bhari hoti hai.) */
+  function lookup(name, key, value) {
+    var h = headers(name), ci = h.indexOf(key), sh = sheet(name), last = sh.getLastRow(); if (ci < 0 || last < 2) return null;
+    if (typeof __READS !== 'undefined') __READS.push(name + ' (1 column)');
+    var col = sh.getRange(2, ci + 1, last - 1, 1).getValues();
+    for (var i = col.length - 1; i >= 0; i--) if (String(col[i][0]) === String(value)) { var o = rowToObj_(name, sh.getRange(i + 2, 1, 1, h.length).getValues()[0]); o._row = i + 2; return o; }
+    return null;
+  }
   function where(name, pred) { return all(name).filter(pred); }
   function index(name, key) { var m = {}; all(name).forEach(function (r) { m[r[key || 'id']] = r; }); return m; }
 
@@ -181,7 +204,7 @@ var Db = (function () {
     if (!objs || !objs.length) return [];
     var sh = sheet(name), rows = objs.map(function (o) { return objToRow_(name, o); });
     var start = sh.getLastRow() + 1;
-    sh.getRange(start, 1, rows.length, headers(name).length).setValues(cells_(rows));
+    w_(name); sh.getRange(start, 1, rows.length, headers(name).length).setValues(cells_(rows));
     if (memo_[name] && !CACHED[name]) { objs.forEach(function (o, i) { var c = rowToObj_(name, rows[i]); c._row = start + i; memo_[name].push(c); }); }
     else invalidate(name);
     return objs;
@@ -192,7 +215,7 @@ var Db = (function () {
     var h = headers(name), merged = {};
     h.forEach(function (k) { merged[k] = (k in patch) ? patch[k] : rec[k]; });
     var row = objToRow_(name, merged);
-    sheet(name).getRange(rec._row, 1, 1, h.length).setValues(cells_([row]));
+    w_(name); sheet(name).getRange(rec._row, 1, 1, h.length).setValues(cells_([row]));
     var clean = rowToObj_(name, row); clean._row = rec._row;
     if (memo_[name] && !CACHED[name]) { var i = memo_[name].indexOf(rec); if (i >= 0) memo_[name][i] = clean; else invalidate(name); } else invalidate(name);
     return clean;
@@ -201,6 +224,7 @@ var Db = (function () {
   function updateBy(name, key, value, patch) { var rec = findOne(name, key, value); if (!rec) throw new Error(name + ' record nahi mila: ' + value); return writeRow_(name, rec, patch); }
   function upsertBy(name, key, obj) { var rec = findOne(name, key, obj[key]); if (rec) return writeRow_(name, rec, obj); appendRows(name, [obj]); return obj; }
   function deleteRows(name, rowNumbers) {
+    w_(name);
     if (!rowNumbers || !rowNumbers.length) return;
     var sh = sheet(name), rows = rowNumbers.slice().sort(function (a, b) { return b - a; }), i = 0;
     while (i < rows.length) { var end = rows[i], start = end; while (i + 1 < rows.length && rows[i + 1] === start - 1) { i++; start = rows[i]; } sh.deleteRows(start, end - start + 1); i++; }
@@ -212,18 +236,24 @@ var Db = (function () {
   var idc_ = 0;
   function newId(prefix) { idc_++; return prefix + '_' + Date.now().toString(36) + idc_.toString(36) + Math.floor(Math.random() * 1296).toString(36); }
   /** Atomic running number, e.g. ADDA-0251. Series are created on demand. */
+  var forced_ = {}, lastSeq_ = null;
+  function lastSeq() { return lastSeq_; }
+  /** Docs.edit: agla number isi series ka yahi ho (ek baar). Bina argument = saaf. */
+  function forceNumber(series, no) { if (series === undefined) forced_ = {}; else forced_[series] = no; }
   function nextNumber(series, prefix, width) {
+    lastSeq_ = null;
+    if (forced_[series]) { var fno = forced_[series]; delete forced_[series]; return fno; }
     var lock = LockService.getScriptLock(); lock.waitLock(10000);
     try {
       invalidate('Sequences');
       var seq = findOne('Sequences', 'series', series);
-      if (!seq) { seq = insert('Sequences', { series: series, prefix: prefix === undefined ? series + '-' : prefix, next_no: 1, fy: fyOf_(), pad: width || 4 }); invalidate('Sequences'); seq = findOne('Sequences', 'series', series); }
+      if (!seq) { var tpl = Series.template(series); seq = insert('Sequences', { series: series, prefix: tpl ? tpl.prefix : (prefix === undefined ? series + '-' : prefix), next_no: 1, fy: fyOf_(), pad: tpl ? (Number(tpl.pad) || width || 4) : (width || 4), suffix: tpl ? (tpl.suffix || '') : '' }); invalidate('Sequences'); seq = findOne('Sequences', 'series', series); }
       var n = Number(seq.next_no) || 1;
-      writeRow_('Sequences', seq, { next_no: n + 1 });
-      return String(seq.prefix) + pad_(n, Number(seq.pad) || 4);
+      writeRow_('Sequences', seq, { next_no: n + 1 }); lastSeq_ = seq;
+      return Series.format(seq, n);      // dukaan ki apni banawat (Series.gs)
     } finally { lock.releaseLock(); }
   }
-  return { withHistory: withHistory, readSheet: readSheet, cells: cells_, ss: ss, setSpreadsheet: setSpreadsheet, withSpreadsheet: withSpreadsheet, sheet: sheet, all: all, count: count, findOne: findOne, byId: byId, where: where, index: index, appendRows: appendRows, insert: insert, update: update, updateBy: updateBy, upsertBy: upsertBy, deleteRows: deleteRows, setting: setting, setSetting: setSetting, settingsMap: settingsMap, newId: newId, nextNumber: nextNumber, invalidate: invalidate, clearCache: clearCache };
+  return { lookup: lookup, version: version, flushDirty: flushDirty, lastSeq: lastSeq, forceNumber: forceNumber, withHistory: withHistory, readSheet: readSheet, cells: cells_, ss: ss, setSpreadsheet: setSpreadsheet, withSpreadsheet: withSpreadsheet, sheet: sheet, all: all, count: count, findOne: findOne, byId: byId, where: where, index: index, appendRows: appendRows, insert: insert, update: update, updateBy: updateBy, upsertBy: upsertBy, deleteRows: deleteRows, setting: setting, setSetting: setSetting, settingsMap: settingsMap, newId: newId, nextNumber: nextNumber, invalidate: invalidate, clearCache: clearCache };
 })();
 
 /**
@@ -332,8 +362,8 @@ var Audit = (function () {
  * No match → the Hinglish sentence goes out unchanged (never blank).
  */
 var REQ_LANG = 'hinglish';
-var SRV_EXACT = {"Party nahi mili":["पार्टी नहीं मिली","Party not found"],"Ledger ka naam":["खाते का नाम","Ledger name"],"Group chuniye":["ग्रुप चुनिए","Choose a group"],"Ledger nahi mila":["खाता नहीं मिला","Ledger not found"],"Ye ledger pehle se hai":["ये खाता पहले से है","This ledger already exists"],"Period: YYYY-MM":["पीरियड: YYYY-MM","Period: YYYY-MM"],"Amount likhein":["रक़म लिखें","Enter the amount"],"Party chuniye":["पार्टी चुनिए","Pick a party"],"Cash ya Bank ledger chuniye":["कैश या बैंक खाता चुनिए","Pick a Cash or Bank ledger"],"Payment nahi mila":["पेमेंट नहीं मिला","Payment not found"],"Kam se kam do line bharein":["कम से कम दो लाइन भरें","Fill at least two lines"],"Voucher nahi mila":["वाउचर नहीं मिला","Voucher not found"],"Ye voucher apni entry (purchase / payment / sale) se hi cancel hoga":["ये वाउचर अपनी एंट्री (ख़रीद / पेमेंट / बिक्री) से ही रद्द होगा","This voucher can only be cancelled from its own entry (purchase / payment / sale)"],"Ledger chuniye":["खाता चुनिए","Pick a ledger"],"GSTIN ka format galat hai":["GSTIN का फ़ॉर्मैट ग़लत है","GSTIN format is wrong"],"Console sirf master link par (bina ?shop=) khulta hai":["कंसोल सिर्फ़ मास्टर लिंक पर (बिना ?shop=) खुलता है","The console opens only on the master link (without ?shop=)"],"Sirf Super Admin":["सिर्फ़ सुपर एडमिन","Super Admin only"],"Client nahi mila":["क्लाइंट नहीं मिला","Client not found"],"Client ka database nahi khula":["क्लाइंट का डेटाबेस नहीं खुला","Could not open the client's database"],"Shop code aur naam zaroori hain":["शॉप कोड और नाम ज़रूरी हैं","Shop code and name are required"],"Kam se kam ek garment type chuniye (jeans, ladies suit, baba suit …)":["कम से कम एक गारमेंट टाइप चुनिए (जीन्स, लेडीज़ सूट, बाबा सूट …)","Pick at least one garment type (jeans, ladies suit, baba suit …)"],"Ye code pehle se hai":["ये कोड पहले से है","This code already exists"],"Owner ka username aur password (kam se kam 4 akshar) dein":["मालिक का यूज़रनेम और पासवर्ड (कम से कम 4 अक्षर) दें","Give the owner's username and password (at least 4 characters)"],"Import ka prakaar galat hai":["इम्पोर्ट का प्रकार ग़लत है","Wrong import type"],"Backup fail hua":["बैकअप फ़ेल हुआ","Backup failed"],"Bahut baar galat password — 10 minute baad koshish karein":["बहुत बार ग़लत पासवर्ड — 10 मिनट बाद कोशिश करें","Too many wrong passwords — try again in 10 minutes"],"Username / mobile number likhein":["यूज़रनेम / मोबाइल नंबर लिखें","Enter username / mobile number"],"Username / PIN galat hai":["यूज़रनेम / PIN ग़लत है","Wrong username / PIN"],"Role galat hai":["रोल ग़लत है","Invalid role"],"Sirf Super Admin hi Super Admin bana sakta hai":["सिर्फ़ सुपर एडमिन ही सुपर एडमिन बना सकता है","Only a Super Admin can create a Super Admin"],"User nahi mila":["यूज़र नहीं मिला","User not found"],"Super Admin ko sirf Super Admin badal sakta hai":["सुपर एडमिन को सिर्फ़ सुपर एडमिन बदल सकता है","Only a Super Admin can change a Super Admin"],"Password kam se kam 4 akshar":["पासवर्ड कम से कम 4 अक्षर","Password must be at least 4 characters"],"Username aur password zaroori hain":["यूज़रनेम और पासवर्ड ज़रूरी हैं","Username and password are required"],"Ye username pehle se hai":["ये यूज़रनेम पहले से है","This username is already taken"],"Karigar ka 10-digit mobile number pehle bharein":["कारीगर का 10 अंक का मोबाइल नंबर पहले भरें","Enter the karigar's 10-digit mobile number first"],"PIN 4 se 6 ank ka ho":["PIN 4 से 6 अंक का हो","PIN must be 4 to 6 digits"],"Ye mobile number kisi aur login mein laga hai":["ये मोबाइल नंबर किसी और लॉगिन में लगा है","This mobile number is used by another login"],"Purana password / PIN galat hai":["पुराना पासवर्ड / PIN ग़लत है","Old password / PIN is wrong"],"Naya password kam se kam 6 akshar ka ho":["नया पासवर्ड कम से कम 6 अक्षर का हो","New password must be at least 6 characters"],"Lock sirf Super Admin laga / hata sakta hai":["लॉक सिर्फ़ सुपर एडमिन लगा / हटा सकता है","Only the Super Admin can lock / unlock"],"Session khatam — dobara login karein":["सेशन ख़त्म — दोबारा लॉगिन करें","Session expired — please log in again"],"Ye kaam karigar login se nahi hota":["ये काम कारीगर लॉगिन से नहीं होता","This cannot be done from a karigar login"],"Ye sirf karigar login ke liye hai":["ये सिर्फ़ कारीगर लॉगिन के लिए है","This is only for karigar logins"],"Abhi entry band hai":["अभी एंट्री बंद है","Entries are closed right now"],"Karigar chuniye":["कारीगर चुनिए","Pick a karigar"],"Ye adda aapke paas nahi hai":["ये अड्डा आपके पास नहीं है","These goods are not with you"],"Shop ka database link nahi hai (Console ▸ client)":["शॉप का डेटाबेस लिंक नहीं है (कंसोल ▸ क्लाइंट)","The shop has no database linked (Console ▸ client)"],"Shop ka database nahi mila":["शॉप का डेटाबेस नहीं मिला","Shop database not found"],"Karigar / party nahi mili":["कारीगर / पार्टी नहीं मिली","Karigar / party not found"],"Kam se kam ek line bharein (item, qty, rate)":["कम से कम एक लाइन भरें (आइटम, मात्रा, रेट)","Fill at least one line (item, qty, rate)"],"Purchase nahi mila":["ख़रीद नहीं मिली","Purchase not found"],"Fabric lot chuniye":["फ़ैब्रिक लॉट चुनिए","Pick a fabric lot"],"Kitna fabric? (qty)":["कितना फ़ैब्रिक? (मात्रा)","How much fabric? (qty)"],"PR nahi mila ya band ho chuka hai":["PR नहीं मिला या बंद हो चुका है","PR not found or already closed"],"Purana PR isi karigar ka hona chahiye":["पुराना PR इसी कारीगर का होना चाहिए","The earlier PR must belong to the same karigar"],"Naam-pe fabric ko dobara issue nahi kar sakte":["नाम-पे फ़ैब्रिक को दोबारा इश्यू नहीं कर सकते","On-account fabric cannot be re-issued"],"Naam-pe ke liye fabric ka rate chahiye":["नाम-पे के लिए फ़ैब्रिक का रेट चाहिए","On-account issue needs the fabric rate"],"PR, lot aur qty bharein":["PR, लॉट और मात्रा भरें","Fill PR, lot and qty"],"Naam-pe entry nahi mili":["नाम-पे एंट्री नहीं मिली","On-account entry not found"],"Itna fabric naam pe bacha hi nahi":["इतना फ़ैब्रिक नाम पे बचा ही नहीं","That much fabric is not left on account"],"Stock line nahi mili":["स्टॉक लाइन नहीं मिली","Stock line not found"],"Farq ka kaaran likhein":["फ़र्क़ का कारण लिखें","Enter the reason for the difference"],"Entry nahi mili":["एंट्री नहीं मिली","Entry not found"],"Karigar login zaroori hai":["कारीगर लॉगिन ज़रूरी है","Karigar login required"],"Ye label maanya nahi hai / यह लेबल मान्य नहीं है":["यह लेबल मान्य नहीं है","This label is not valid"],"Apna naam chuniye":["अपना नाम चुनिए","Pick your name"],"Kya karna hai?":["क्या करना है?","What do you want to do?"],"Koi bundle nahi mila":["कोई बंडल नहीं मिला","No bundle found"],"Naam zaroori hai":["नाम ज़रूरी है","Name is required"],"Design ka naam / number likhein":["डिज़ाइन का नाम / नंबर लिखें","Enter the design name / number"],"Design nahi mila":["डिज़ाइन नहीं मिला","Design not found"],"Process ka naam":["प्रोसेस का नाम","Process name"],"Process nahi mila":["प्रोसेस नहीं मिला","Process not found"],"Ye process pehle se hai":["ये प्रोसेस पहले से है","This process already exists"],"Garment type nahi mila":["गारमेंट टाइप नहीं मिला","Garment type not found"],"Process chuniye":["प्रोसेस चुनिए","Pick a process"],"Rate galat hai":["रेट ग़लत है","Invalid rate"],"Item ka naam":["आइटम का नाम","Item name"],"Table galat":["टेबल ग़लत","Wrong table"],"Parchi ka amount likhein":["पर्ची की रक़म लिखें","Enter the parchi amount"],"Parchi nahi mili":["पर्ची नहीं मिली","Parchi not found"],"Ye parchi pending nahi hai":["ये पर्ची पेंडिंग नहीं है","This parchi is not pending"],"Amount galat hai":["रक़म ग़लत है","Invalid amount"],"Kis fabricator ne diya? Party chuniye":["किस फ़ैब्रिकेटर ने दिया? पार्टी चुनिए","Which fabricator paid? Pick the party"],"Supplier ka naam likhein":["सप्लायर का नाम लिखें","Enter the supplier's name"],"Parchi maalik ko bhej di ✔":["पर्ची मालिक को भेज दी ✔","Parchi sent to the owner ✔"],"Login zaroori hai":["लॉगिन ज़रूरी है","Login required"],"Bundle / adda nahi mila":["बंडल / अड्डा नहीं मिला","Bundle / job not found"],"Ye entry pehle alag data ke saath aa chuki hai — dobara banayein":["ये एंट्री पहले अलग डेटा के साथ आ चुकी है — दोबारा बनाएँ","This entry already arrived with different data — make it again"],"Kitne pcs bheje?":["कितने पीस भेजे?","How many pcs sent?"],"Ye adda band ho chuka hai":["ये अड्डा बंद हो चुका है","This job is closed"],"Ye maal \"bheja\" mein darj nahi mila":["ये माल \"भेजा\" में दर्ज नहीं मिला","No \"Sent\" entry found for these goods"],"Ye entry cancel ho chuki hai":["ये एंट्री रद्द हो चुकी है","This entry is already cancelled"],"Qty galat hai":["मात्रा ग़लत है","Invalid qty"],"Kis ke paas mila?":["किसके पास मिला?","Received by whom?"],"Maal abhi \"mila\" nahi hua":["माल अभी \"मिला\" नहीं हुआ","The goods are not yet received"],"Ye bundle baad mein split hua hai — pehle tukde wapas milaiye":["ये बंडल बाद में बँटा है — पहले टुकड़े वापस मिलाइए","This bundle was split later — merge the parts back first"],"Bundle ab active nahi hai":["बंडल अब चालू नहीं है","Bundle is no longer active"],"Adda chuniye":["अड्डा चुनिए","Pick a job"],"Ye adda kisi karigar ke paas nahi hai":["ये अड्डा किसी कारीगर के पास नहीं है","This job is not with any karigar"],"Request nahi mili":["रिक्वेस्ट नहीं मिली","Request not found"],"Ye request aapki nahi hai":["ये रिक्वेस्ट आपकी नहीं है","This request is not yours"],"Ye shortage pending nahi hai":["ये कमी पेंडिंग नहीं है","This shortage is not pending"],"Faisla chuniye":["फ़ैसला चुनिए","Pick a decision"],"Pehle physical faisla karein":["पहले फ़िज़िकल फ़ैसला करें","Make the physical decision first"],"Rate / amount likhein (ya \"Maaf\" karein)":["रेट / रक़म लिखें (या \"माफ़\" करें)","Enter rate / amount (or \"Waive\")"],"Ye aapki entry nahi hai":["ये आपकी एंट्री नहीं है","This is not your entry"],"Is entry par recovery nahi ho sakti":["इस एंट्री पर रिकवरी नहीं हो सकती","Recovery is not possible on this entry"],"Kitne pcs mile?":["कितने पीस मिले?","How many pcs received?"],"Ye maal pehle se aapke paas darj hai":["ये माल पहले से आपके पास दर्ज है","These goods are already recorded with you"],"Theek hai ✔":["ठीक है ✔","OK ✔"],"Split qty galat hai":["बाँटने की मात्रा ग़लत है","Invalid split qty"],"PR nahi mila":["PR नहीं मिला","PR not found"],"Sample nahi mila":["सैंपल नहीं मिला","Sample not found"],"PR chuniye (fabric kis ko diya tha)":["PR चुनिए (फ़ैब्रिक किसको दिया था)","Pick the PR (who the fabric was issued to)"],"Kitne pcs / sets kate?":["कितने पीस / सेट कटे?","How many pcs / sets were cut?"],"Design chuniye ya naya naam likhein":["डिज़ाइन चुनिए या नया नाम लिखें","Pick a design or type a new name"],"Bundle ka total kul pcs ke barabar hona chahiye":["बंडल का जोड़ कुल पीस के बराबर होना चाहिए","Bundle total must equal total pcs"],"Adda nahi mila":["अड्डा नहीं मिला","Job not found"],"Bundle nahi mila":["बंडल नहीं मिला","Bundle not found"],"Bundle raaste mein hai — pehle \"Mila\" karo":["बंडल रास्ते में है — पहले \"मिला\" करो","Bundle is in transit — receive it first"],"Kam se kam 2 bundle chuniye":["कम से कम 2 बंडल चुनिए","Pick at least 2 bundles"],"Sirf ek hi adda ke, ek hi jagah aur ek hi process ke bundle mil sakte hain":["सिर्फ़ एक ही अड्डे के, एक ही जगह और एक ही प्रोसेस के बंडल मिल सकते हैं","Only bundles of the same job, at the same place and in the same process can be merged"],"Adda nahi mila ya band hai":["अड्डा नहीं मिला या बंद है","Job not found or closed"],"Kitne pcs taiyaar? (A / B grade)":["कितने पीस तैयार? (A / B ग्रेड)","How many pcs finished? (A / B grade)"],"Design chuniye":["डिज़ाइन चुनिए","Pick a design"],"Sample approve karein":["सैंपल मंज़ूर करें","Approve the sample"],"Rate bharein taaki hisaab sahi bane":["रेट भरें ताकि हिसाब सही बने","Fill the rates so accounts come out right"],"Jaanch lein — kisne bheja?":["जाँच लें — किसने भेजा?","Check — who sent it?"],"Kam se kam ek item daalein":["कम से कम एक आइटम डालें","Add at least one item"],"Bill nahi mila":["बिल नहीं मिला","Bill not found"],"Is bill ka return ban chuka hai — pehle use cancel karein":["इस बिल की वापसी बन चुकी है — पहले उसे रद्द करें","A return exists for this bill — cancel that first"],"Kitna maal wapas aaya?":["कितना माल वापस आया?","How many goods came back?"],"Telegram bot abhi set nahi hua (Super Admin: bot token + username)":["टेलीग्राम बॉट अभी सेट नहीं हुआ (सुपर एडमिन: बॉट टोकन + यूज़रनेम)","Telegram bot is not set up yet (Super Admin: bot token + username)"],"Bot samajh nahi paaya — ek baar baat kar lein":["बॉट समझ नहीं पाया — एक बार बात कर लें","The bot could not understand — please have a word"],"Is phone / browser par notification nahi chal sakta":["इस फ़ोन / ब्राउज़र पर नोटिफ़िकेशन नहीं चल सकता","Notifications are not supported on this phone / browser"],"Notification chalu ho gaya ✔":["नोटिफ़िकेशन चालू हो गया ✔","Notifications are on ✔"],"Ye purana record archive mein hai — ise badla nahi ja sakta":["ये पुराना रिकॉर्ड आर्काइव में है — इसे बदला नहीं जा सकता","This old record is in the archive — it cannot be changed"],"Ye saal band hokar archive ho chuka hai — is tareekh mein nayi entry nahi ho sakti":["ये साल बंद होकर आर्काइव हो चुका है — इस तारीख़ में नई एंट्री नहीं हो सकती","That year is closed and archived — no new entry can be made on this date"],"Ye pichhle saal ka balance hai — ise cancel nahi kar sakte":["ये पिछले साल का बैलेंस है — इसे रद्द नहीं कर सकते","This is last year's balance — it cannot be cancelled"]};
-var SRV_PATS = [["^Software ka plan khatam ho gaya hai — abhi sirf dekh sakte hain\\. ([\\s\\S]*?) se baat karein\\.$",[0],"सॉफ़्टवेयर का प्लान ख़त्म हो गया है — अभी सिर्फ़ देख सकते हैं। {0} से बात करें।","The plan has expired — view only for now. Talk to {0}."],["^Bheje ([\\s\\S]*?) the — ([\\s\\S]*?) kaise mile\\? Zyada aaye hain toh munim se \"Bheja\" theek karwaiye$",[0,1],"भेजे {0} थे — {1} कैसे मिले? ज़्यादा आए हैं तो मुनीम से \"भेजा\" ठीक करवाइए","{0} were sent — how did {1} arrive? If more came, ask the munim to correct the \"Sent\" entry"],["^Is PR ka ([\\s\\S]*?) fabric abhi ([\\s\\S]*?) ke paas hai — pehle wapas lo ya agle PR mein use karo$",[0,1],"इस PR का {0} फ़ैब्रिक अभी {1} के पास है — पहले वापस लो या अगले PR में इस्तेमाल करो","{0} fabric of this PR is still with {1} — take it back or use it in the next PR first"],["^Ye mahina \\(([\\s\\S]*?)\\) lock hai — entry nahi badal sakti\\. Accountant se baat karein\\.$",[0],"ये महीना ({0}) लॉक है — एंट्री नहीं बदल सकती। अकाउंटेंट से बात करें।","This month ({0}) is locked — entries cannot be changed. Talk to your accountant."],["^([\\s\\S]*?) abhi raaste mein hai \\(([\\s\\S]*?) ko bheja ja chuka\\) — pehle \"Mila\" hona chahiye$",[0,1],"{0} अभी रास्ते में है ({1} को भेजा जा चुका) — पहले \"मिला\" होना चाहिए","{0} is in transit (already sent to {1}) — it must be received first"],["^Abhi ([\\s\\S]*?) pcs baaki hain \\(([\\s\\S]*?)\\) — pehle finished mein lo ya shortage tay karo$",[0,1],"अभी {0} पीस बाक़ी हैं ({1}) — पहले तैयार स्टॉक में लो या कमी तय करो","{0} pcs still pending ({1}) — move to finished or settle the shortage first"],["^Is bill ka fabric \\(([\\s\\S]*?)\\) aage issue ho chuka hai — pehle wapas lo$",[0],"इस बिल का फ़ैब्रिक ({0}) आगे दिया जा चुका है — पहले वापस लो","Fabric from this bill ({0}) has already been issued — take it back first"],["^Iske baad ([\\s\\S]*?) aur entry ho chuki hain — pehle unhe cancel karein$",[0],"इसके बाद {0} और एंट्री हो चुकी हैं — पहले उन्हें रद्द करें","{0} later entries exist — cancel those first"],["^Is karigar ke paas abhi ([\\s\\S]*?) bundle pade hain — pehle wapas lo$",[0],"इस कारीगर के पास अभी {0} बंडल पड़े हैं — पहले वापस लो","This karigar still holds {0} bundles — take them back first"],["^([\\s\\S]*?) ne ([\\s\\S]*?) pcs mila bola; ([\\s\\S]*?) se bheja kisne\\? Jaanch lein\\.$",[0,1,2],"{0} ने {1} पीस मिला बोला; {2} से भेजा किसने? जाँच लें।","{0} says {1} pcs received; who sent them from {2}? Please check."],["^Dono taraf ka total barabar hona chahiye \\(([\\s\\S]*?) ≠ ([\\s\\S]*?)\\)$",[0,1],"दोनों तरफ़ का जोड़ बराबर होना चाहिए ({0} ≠ {1})","Both sides must total the same ({0} ≠ {1})"],["^Size ka total \\(([\\s\\S]*?)\\) A\\-grade pcs \\(([\\s\\S]*?)\\) ke barabar ho$",[0,1],"साइज़ का जोड़ ({0}) A-ग्रेड पीस ({1}) के बराबर हो","Size total ({0}) must equal A-grade pcs ({1})"],["^Aapke paas is kaam ki permission nahi hai \\(([\\s\\S]*?)\\)$",[0],"आपके पास इस काम की इजाज़त नहीं है ({0})","You do not have permission for this ({0})"],["^Ye suvidha is shop ke liye chalu nahi hai \\(([\\s\\S]*?)\\)$",[0],"ये सुविधा इस शॉप के लिए चालू नहीं है ({0})","This feature is not enabled for this shop ({0})"],["^([\\s\\S]*?) ab active nahi hai \\(band / merge ho chuka\\)$",[0],"{0} अब चालू नहीं है (बंद / मर्ज हो चुका)","{0} is no longer active (closed / merged)"],["^([\\s\\S]*?) pcs ([\\s\\S]*?) din se raaste mein — \"Mila\" nahi hua$",[0,1],"{0} पीस {1} दिन से रास्ते में — \"मिला\" नहीं हुआ","{0} pcs in transit for {1} days — not yet received"],["^Size ka total \\(([\\s\\S]*?)\\) aur kul pcs \\(([\\s\\S]*?)\\) alag hain$",[0,1],"साइज़ का जोड़ ({0}) और कुल पीस ({1}) अलग हैं","Size total ({0}) and total pcs ({1}) differ"],["^Ye shop abhi band hai — ([\\s\\S]*?) se baat karein$",[0],"ये शॉप अभी बंद है — {0} से बात करें","This shop is currently suspended — talk to {0}"],["^([\\s\\S]*?) mein sirf ([\\s\\S]*?) pcs hain \\(([\\s\\S]*?) nahi bhej sakte\\)$",[0,1,2],"{0} में सिर्फ़ {1} पीस हैं ({2} नहीं भेज सकते)","{0} has only {1} pcs (cannot send {2})"],["^Ye setting lock hai — ([\\s\\S]*?) se baat karein$",[0],"ये सेटिंग लॉक है — {0} से बात करें","This setting is locked — talk to {0}"],["^Shop \"([\\s\\S]*?)\" nahi mila — link check karein$",[0],"शॉप \"{0}\" नहीं मिली — लिंक जाँचें","Shop \"{0}\" not found — check the link"],["^([\\s\\S]*?) ne ([\\s\\S]*?) bheje, ([\\s\\S]*?) ko ([\\s\\S]*?) mile\\. Faisla karein\\.$",[0,1,2,3],"{0} ने {1} भेजे, {2} को {3} मिले। फ़ैसला करें।","{0} sent {1}, {2} received {3}. Please decide."],["^Shortage ([\\s\\S]*?) pcs · ([\\s\\S]*?) · ₹([\\s\\S]*?) — baat karni hai$",[0,1,2],"कमी {0} पीस · {1} · ₹{2} — बात करनी है","Shortage {0} pcs · {1} · ₹{2} — wants to talk"],["^Tukdon ka total ([\\s\\S]*?) hona chahiye \\(abhi ([\\s\\S]*?)\\)$",[0,1],"टुकड़ों का जोड़ {0} होना चाहिए (अभी {1})","Parts must total {0} (now {1})"],["^Voucher balance nahi hua \\(Dr ([\\s\\S]*?) ≠ Cr ([\\s\\S]*?)\\)$",[0,1],"वाउचर बैलेंस नहीं हुआ (Dr {0} ≠ Cr {1})","Voucher does not balance (Dr {0} ≠ Cr {1})"],["^Is PR mein ([\\s\\S]*?) ke paas sirf ([\\s\\S]*?) ([\\s\\S]*?) bacha hai$",[0,1,2],"इस PR में {0} के पास सिर्फ़ {1} {2} बचा है","In this PR {0} has only {1} {2} left"],["^([\\s\\S]*?) mein ([\\s\\S]*?) ka sirf ([\\s\\S]*?) ([\\s\\S]*?) bacha hai \\(maanga ([\\s\\S]*?)\\)$",[0,1,2,3,4],"{0} में {1} का सिर्फ़ {2} {3} बचा है (माँगा {4})","{0} has only {2} {3} of {1} left (asked {4})"],["^([\\s\\S]*?) ka sample r([\\s\\S]*?) approve / reject karein$",[0,1],"{0} का सैंपल r{1} मंज़ूर / नामंज़ूर करें","Approve / reject {0}'s sample r{1}"],["^([\\s\\S]*?)dukaan par sirf ([\\s\\S]*?) pcs hain \\(maange ([\\s\\S]*?)\\)([\\s\\S]*?)$",[0,1,2,3],"{0}दुकान पर सिर्फ़ {1} पीस हैं (माँगे {2}){3}","{0}only {1} pcs at the shop (asked {2}){3}"],["^([\\s\\S]*?): ([\\s\\S]*?) beche the, ([\\s\\S]*?) pehle wapas aa chuke$",[0,1,2],"{0}: {1} बेचे थे, {2} पहले वापस आ चुके","{0}: {1} sold, {2} already returned"],["^Fabric stock kam hai \\(([\\s\\S]*?) bacha hai\\)$",[0],"फ़ैब्रिक स्टॉक कम है ({0} बचा है)","Not enough fabric in stock ({0} left)"],["^\"([\\s\\S]*?)\" — ye label / number nahi mila$",[0],"\"{0}\" — ये लेबल / नंबर नहीं मिला","\"{0}\" — label / number not found"],["^([\\s\\S]*?)Ye maal aapke paas darj nahi hai$",[0],"{0}ये माल आपके पास दर्ज नहीं है","{0}These goods are not recorded with you"],["^Shop ka database nahi khula: ([\\s\\S]*?)$",[0],"शॉप का डेटाबेस नहीं खुला: {0}","Could not open the shop database: {0}"],["^Ye pehle hi darj hai \\(([\\s\\S]*?) mila\\)$",[0],"ये पहले ही दर्ज है ({0} मिला)","Already recorded ({0} received)"],["^([\\s\\S]*?) · ([\\s\\S]*?) — aane par \"Mila\" karein$",[0,1],"{0} · {1} — आने पर \"मिला\" करें","{0} · {1} — tap \"Received\" when it arrives"],["^Design code \"([\\s\\S]*?)\" pehle se hai$",[0],"डिज़ाइन कोड \"{0}\" पहले से है","Design code \"{0}\" already exists"],["^([\\s\\S]*?) mile, ([\\s\\S]*?) baaki \\(raaste mein\\)$",[0,1],"{0} मिले, {1} बाक़ी (रास्ते में)","{0} received, {1} pending (in transit)"],["^([\\s\\S]*?) · approve / reject karein$",[0],"{0} · मंज़ूर / नामंज़ूर करें","{0} · approve / reject"],["^Maal pehle se ([\\s\\S]*?) ke paas hai$",[0],"माल पहले से {0} के पास है","The goods are already with {0}"],["^Ye maal ([\\s\\S]*?) ko bheja gaya hai$",[0],"ये माल {0} को भेजा गया है","These goods were sent to {0}"],["^([\\s\\S]*?) · ([\\s\\S]*?) pcs — paisa tay karein$",[0,1],"{0} · {1} पीस — पैसा तय करें","{0} · {1} pcs — set the amount"],["^([\\s\\S]*?) maal bina \"Bheja\" ke mila$",[0],"{0} माल बिना \"भेजा\" के मिला","{0} lots received without a \"Sent\" entry"],["^Finished stock kam hai: ([\\s\\S]*?)([\\s\\S]*?)$",[0,1],"तैयार स्टॉक कम है: {0}{1}","Not enough finished stock: {0}{1}"],["^Bina \"Bheja\" ke mila — ([\\s\\S]*?)$",[0],"बिना \"भेजा\" के मिला — {0}","Received without a \"Sent\" entry — {0}"],["^([\\s\\S]*?) kaam ka rate nahi laga$",[0],"{0} काम का रेट नहीं लगा","{0} jobs have no rate"],["^([\\s\\S]*?) pcs due · ([\\s\\S]*?) aaye · ([\\s\\S]*?) din$",[0,1,2],"{0} पीस बाक़ी · {1} आए · {2} दिन","{0} pcs due · {1} received · {2} days"],["^([\\s\\S]*?) pcs · ([\\s\\S]*?) · uthwa lijiye$",[0,1],"{0} पीस · {1} · उठवा लीजिए","{0} pcs · {1} · please collect"],["^([\\s\\S]*?) din se khabar nahi$",[0],"{0} दिन से ख़बर नहीं","No update for {0} days"],["^Ledger nahi mila: ([\\s\\S]*?)$",[0],"खाता नहीं मिला: {0}","Ledger not found: {0}"],["^Ye PR ([\\s\\S]*?) ke naam hai$",[0],"ये PR {0} के नाम है","This PR belongs to {0}"],["^([\\s\\S]*?) → ([\\s\\S]*?) · faisla baaki$",[0,1],"{0} → {1} · फ़ैसला बाक़ी","{0} → {1} · decision pending"],["^([\\s\\S]*?) · approve karein$",[0],"{0} · मंज़ूर करें","{0} · approve"],["^Unknown action: ([\\s\\S]*?)$",[0],"अनजान एक्शन: {0}","Unknown action: {0}"],["^([\\s\\S]*?): ([\\s\\S]*?) pcs taiyaar ✔$",[0,1],"{0}: {1} पीस तैयार ✔","{0}: {1} pcs ready ✔"],["^Urgent — ([\\s\\S]*?) · ([\\s\\S]*?) pcs([\\s\\S]*?)$",[0,1,2],"अर्जेंट — {0} · {1} पीस{2}","Urgent — {0} · {1} pcs{2}"],["^\"([\\s\\S]*?)\" pehle se hai$",[0],"\"{0}\" पहले से है","\"{0}\" already exists"],["^([\\s\\S]*?): kaam poora — ([\\s\\S]*?)$",[0,1],"{0}: काम पूरा — {1}","{0}: work done — {1}"],["^([\\s\\S]*?) ko aapatti hai$",[0],"{0} को आपत्ति है","{0} objects"],["^([\\s\\S]*?) \\(Telegram\\): \"([\\s\\S]*?)\"$",[0,1],"{0} (टेलीग्राम): \"{1}\"","{0} (Telegram): \"{1}\""],["^([\\s\\S]*?) ne ([\\s\\S]*?) pcs bheje$",[0,1],"{0} ने {1} पीस भेजे","{0} sent {1} pcs"],["^Sample aaya — ([\\s\\S]*?)$",[0],"सैंपल आया — {0}","Sample arrived — {0}"],["^([\\s\\S]*?): rate likhein$",[0],"{0}: रेट लिखें","{0}: enter the rate"],["^([\\s\\S]*?) pcs kam — ([\\s\\S]*?)$",[0,1],"{0} पीस कम — {1}","{0} pcs short — {1}"],["^([\\s\\S]*?) · ([\\s\\S]*?) pcs kam$",[0,1],"{0} · {1} पीस कम","{0} · {1} pcs short"],["^([\\s\\S]*?) · naam pe$",[0],"{0} · नाम पे","{0} · on account"],["^([\\s\\S]*?) chuniye$",[0],"{0} चुनिए","Pick {0}"],["^Parchi ₹([\\s\\S]*?)([\\s\\S]*?)$",[0,1],"पर्ची ₹{0}{1}","Parchi ₹{0}{1}"],["^([\\s\\S]*?) ke naam$",[0],"{0} के नाम","charged to {0}"],["^([\\s\\S]*?): ([\\s\\S]*?) mila([\\s\\S]*?)$",[0,1,2],"{0}: {1} मिला{2}","{0}: {1} received{2}"]];
+var SRV_EXACT = {"Party nahi mili":["पार्टी नहीं मिली","Party not found"],"Ledger ka naam":["खाते का नाम","Ledger name"],"Group chuniye":["ग्रुप चुनिए","Choose a group"],"Ledger nahi mila":["खाता नहीं मिला","Ledger not found"],"Ye ledger pehle se hai":["ये खाता पहले से है","This ledger already exists"],"Period: YYYY-MM":["पीरियड: YYYY-MM","Period: YYYY-MM"],"Amount likhein":["रक़म लिखें","Enter the amount"],"Party chuniye":["पार्टी चुनिए","Pick a party"],"Cash ya Bank ledger chuniye":["कैश या बैंक खाता चुनिए","Pick a Cash or Bank ledger"],"Payment nahi mila":["पेमेंट नहीं मिला","Payment not found"],"Kam se kam do line bharein":["कम से कम दो लाइन भरें","Fill at least two lines"],"Voucher nahi mila":["वाउचर नहीं मिला","Voucher not found"],"Ye voucher apni entry (purchase / payment / sale) se hi cancel hoga":["ये वाउचर अपनी एंट्री (ख़रीद / पेमेंट / बिक्री) से ही रद्द होगा","This voucher can only be cancelled from its own entry (purchase / payment / sale)"],"Ledger chuniye":["खाता चुनिए","Pick a ledger"],"GSTIN ka format galat hai":["GSTIN का फ़ॉर्मैट ग़लत है","GSTIN format is wrong"],"Console sirf master link par (bina ?shop=) khulta hai":["कंसोल सिर्फ़ मास्टर लिंक पर (बिना ?shop=) खुलता है","The console opens only on the master link (without ?shop=)"],"Sirf Super Admin":["सिर्फ़ सुपर एडमिन","Super Admin only"],"Client nahi mila":["क्लाइंट नहीं मिला","Client not found"],"Client ka database nahi khula":["क्लाइंट का डेटाबेस नहीं खुला","Could not open the client's database"],"Shop code aur naam zaroori hain":["शॉप कोड और नाम ज़रूरी हैं","Shop code and name are required"],"Kam se kam ek garment type chuniye (jeans, ladies suit, baba suit …)":["कम से कम एक गारमेंट टाइप चुनिए (जीन्स, लेडीज़ सूट, बाबा सूट …)","Pick at least one garment type (jeans, ladies suit, baba suit …)"],"Ye code pehle se hai":["ये कोड पहले से है","This code already exists"],"Owner ka username aur password (kam se kam 4 akshar) dein":["मालिक का यूज़रनेम और पासवर्ड (कम से कम 4 अक्षर) दें","Give the owner's username and password (at least 4 characters)"],"Import ka prakaar galat hai":["इम्पोर्ट का प्रकार ग़लत है","Wrong import type"],"Backup fail hua":["बैकअप फ़ेल हुआ","Backup failed"],"Bahut baar galat password — 10 minute baad koshish karein":["बहुत बार ग़लत पासवर्ड — 10 मिनट बाद कोशिश करें","Too many wrong passwords — try again in 10 minutes"],"Username / mobile number likhein":["यूज़रनेम / मोबाइल नंबर लिखें","Enter username / mobile number"],"Username / PIN galat hai":["यूज़रनेम / PIN ग़लत है","Wrong username / PIN"],"Role galat hai":["रोल ग़लत है","Invalid role"],"Sirf Super Admin hi Super Admin bana sakta hai":["सिर्फ़ सुपर एडमिन ही सुपर एडमिन बना सकता है","Only a Super Admin can create a Super Admin"],"User nahi mila":["यूज़र नहीं मिला","User not found"],"Super Admin ko sirf Super Admin badal sakta hai":["सुपर एडमिन को सिर्फ़ सुपर एडमिन बदल सकता है","Only a Super Admin can change a Super Admin"],"Password kam se kam 4 akshar":["पासवर्ड कम से कम 4 अक्षर","Password must be at least 4 characters"],"Username aur password zaroori hain":["यूज़रनेम और पासवर्ड ज़रूरी हैं","Username and password are required"],"Ye username pehle se hai":["ये यूज़रनेम पहले से है","This username is already taken"],"Karigar ka 10-digit mobile number pehle bharein":["कारीगर का 10 अंक का मोबाइल नंबर पहले भरें","Enter the karigar's 10-digit mobile number first"],"PIN 4 se 6 ank ka ho":["PIN 4 से 6 अंक का हो","PIN must be 4 to 6 digits"],"Ye mobile number kisi aur login mein laga hai":["ये मोबाइल नंबर किसी और लॉगिन में लगा है","This mobile number is used by another login"],"Purana password / PIN galat hai":["पुराना पासवर्ड / PIN ग़लत है","Old password / PIN is wrong"],"Naya password kam se kam 6 akshar ka ho":["नया पासवर्ड कम से कम 6 अक्षर का हो","New password must be at least 6 characters"],"Lock sirf Super Admin laga / hata sakta hai":["लॉक सिर्फ़ सुपर एडमिन लगा / हटा सकता है","Only the Super Admin can lock / unlock"],"Session khatam — dobara login karein":["सेशन ख़त्म — दोबारा लॉगिन करें","Session expired — please log in again"],"Ye kaam karigar login se nahi hota":["ये काम कारीगर लॉगिन से नहीं होता","This cannot be done from a karigar login"],"Ye sirf karigar login ke liye hai":["ये सिर्फ़ कारीगर लॉगिन के लिए है","This is only for karigar logins"],"Abhi entry band hai":["अभी एंट्री बंद है","Entries are closed right now"],"Karigar chuniye":["कारीगर चुनिए","Pick a karigar"],"Ye adda aapke paas nahi hai":["ये अड्डा आपके पास नहीं है","These goods are not with you"],"Shop ka database link nahi hai (Console ▸ client)":["शॉप का डेटाबेस लिंक नहीं है (कंसोल ▸ क्लाइंट)","The shop has no database linked (Console ▸ client)"],"Shop ka database nahi mila":["शॉप का डेटाबेस नहीं मिला","Shop database not found"],"Karigar / party nahi mili":["कारीगर / पार्टी नहीं मिली","Karigar / party not found"],"Kam se kam ek line bharein (item, qty, rate)":["कम से कम एक लाइन भरें (आइटम, मात्रा, रेट)","Fill at least one line (item, qty, rate)"],"Purchase nahi mila":["ख़रीद नहीं मिली","Purchase not found"],"Fabric lot chuniye":["फ़ैब्रिक लॉट चुनिए","Pick a fabric lot"],"Kitna fabric? (qty)":["कितना फ़ैब्रिक? (मात्रा)","How much fabric? (qty)"],"PR nahi mila ya band ho chuka hai":["PR नहीं मिला या बंद हो चुका है","PR not found or already closed"],"Purana PR isi karigar ka hona chahiye":["पुराना PR इसी कारीगर का होना चाहिए","The earlier PR must belong to the same karigar"],"Naam-pe fabric ko dobara issue nahi kar sakte":["नाम-पे फ़ैब्रिक को दोबारा इश्यू नहीं कर सकते","On-account fabric cannot be re-issued"],"Naam-pe ke liye fabric ka rate chahiye":["नाम-पे के लिए फ़ैब्रिक का रेट चाहिए","On-account issue needs the fabric rate"],"PR, lot aur qty bharein":["PR, लॉट और मात्रा भरें","Fill PR, lot and qty"],"Naam-pe entry nahi mili":["नाम-पे एंट्री नहीं मिली","On-account entry not found"],"Itna fabric naam pe bacha hi nahi":["इतना फ़ैब्रिक नाम पे बचा ही नहीं","That much fabric is not left on account"],"Stock line nahi mili":["स्टॉक लाइन नहीं मिली","Stock line not found"],"Farq ka kaaran likhein":["फ़र्क़ का कारण लिखें","Enter the reason for the difference"],"Entry nahi mili":["एंट्री नहीं मिली","Entry not found"],"Karigar login zaroori hai":["कारीगर लॉगिन ज़रूरी है","Karigar login required"],"Ye label maanya nahi hai / यह लेबल मान्य नहीं है":["यह लेबल मान्य नहीं है","This label is not valid"],"Apna naam chuniye":["अपना नाम चुनिए","Pick your name"],"Kya karna hai?":["क्या करना है?","What do you want to do?"],"Koi bundle nahi mila":["कोई बंडल नहीं मिला","No bundle found"],"Naam zaroori hai":["नाम ज़रूरी है","Name is required"],"Design ka naam / number likhein":["डिज़ाइन का नाम / नंबर लिखें","Enter the design name / number"],"Design nahi mila":["डिज़ाइन नहीं मिला","Design not found"],"Process ka naam":["प्रोसेस का नाम","Process name"],"Process nahi mila":["प्रोसेस नहीं मिला","Process not found"],"Ye process pehle se hai":["ये प्रोसेस पहले से है","This process already exists"],"Garment type nahi mila":["गारमेंट टाइप नहीं मिला","Garment type not found"],"Process chuniye":["प्रोसेस चुनिए","Pick a process"],"Rate galat hai":["रेट ग़लत है","Invalid rate"],"Item ka naam":["आइटम का नाम","Item name"],"Table galat":["टेबल ग़लत","Wrong table"],"Parchi ka amount likhein":["पर्ची की रक़म लिखें","Enter the parchi amount"],"Parchi nahi mili":["पर्ची नहीं मिली","Parchi not found"],"Ye parchi pending nahi hai":["ये पर्ची पेंडिंग नहीं है","This parchi is not pending"],"Amount galat hai":["रक़म ग़लत है","Invalid amount"],"Kis fabricator ne diya? Party chuniye":["किस फ़ैब्रिकेटर ने दिया? पार्टी चुनिए","Which fabricator paid? Pick the party"],"Supplier ka naam likhein":["सप्लायर का नाम लिखें","Enter the supplier's name"],"Parchi maalik ko bhej di ✔":["पर्ची मालिक को भेज दी ✔","Parchi sent to the owner ✔"],"Login zaroori hai":["लॉगिन ज़रूरी है","Login required"],"Bundle / adda nahi mila":["बंडल / अड्डा नहीं मिला","Bundle / job not found"],"Ye entry pehle alag data ke saath aa chuki hai — dobara banayein":["ये एंट्री पहले अलग डेटा के साथ आ चुकी है — दोबारा बनाएँ","This entry already arrived with different data — make it again"],"Kitne pcs bheje?":["कितने पीस भेजे?","How many pcs sent?"],"Ye adda band ho chuka hai":["ये अड्डा बंद हो चुका है","This job is closed"],"Ye maal \"bheja\" mein darj nahi mila":["ये माल \"भेजा\" में दर्ज नहीं मिला","No \"Sent\" entry found for these goods"],"Ye entry cancel ho chuki hai":["ये एंट्री रद्द हो चुकी है","This entry is already cancelled"],"Qty galat hai":["मात्रा ग़लत है","Invalid qty"],"Kis ke paas mila?":["किसके पास मिला?","Received by whom?"],"Maal abhi \"mila\" nahi hua":["माल अभी \"मिला\" नहीं हुआ","The goods are not yet received"],"Ye bundle baad mein split hua hai — pehle tukde wapas milaiye":["ये बंडल बाद में बँटा है — पहले टुकड़े वापस मिलाइए","This bundle was split later — merge the parts back first"],"Bundle ab active nahi hai":["बंडल अब चालू नहीं है","Bundle is no longer active"],"Adda chuniye":["अड्डा चुनिए","Pick a job"],"Ye adda kisi karigar ke paas nahi hai":["ये अड्डा किसी कारीगर के पास नहीं है","This job is not with any karigar"],"Request nahi mili":["रिक्वेस्ट नहीं मिली","Request not found"],"Ye request aapki nahi hai":["ये रिक्वेस्ट आपकी नहीं है","This request is not yours"],"Ye shortage pending nahi hai":["ये कमी पेंडिंग नहीं है","This shortage is not pending"],"Faisla chuniye":["फ़ैसला चुनिए","Pick a decision"],"Pehle physical faisla karein":["पहले फ़िज़िकल फ़ैसला करें","Make the physical decision first"],"Rate / amount likhein (ya \"Maaf\" karein)":["रेट / रक़म लिखें (या \"माफ़\" करें)","Enter rate / amount (or \"Waive\")"],"Ye aapki entry nahi hai":["ये आपकी एंट्री नहीं है","This is not your entry"],"Is entry par recovery nahi ho sakti":["इस एंट्री पर रिकवरी नहीं हो सकती","Recovery is not possible on this entry"],"Kitne pcs mile?":["कितने पीस मिले?","How many pcs received?"],"Ye maal pehle se aapke paas darj hai":["ये माल पहले से आपके पास दर्ज है","These goods are already recorded with you"],"Theek hai ✔":["ठीक है ✔","OK ✔"],"Split qty galat hai":["बाँटने की मात्रा ग़लत है","Invalid split qty"],"PR nahi mila":["PR नहीं मिला","PR not found"],"Sample nahi mila":["सैंपल नहीं मिला","Sample not found"],"PR chuniye (fabric kis ko diya tha)":["PR चुनिए (फ़ैब्रिक किसको दिया था)","Pick the PR (who the fabric was issued to)"],"Kitne pcs / sets kate?":["कितने पीस / सेट कटे?","How many pcs / sets were cut?"],"Design chuniye ya naya naam likhein":["डिज़ाइन चुनिए या नया नाम लिखें","Pick a design or type a new name"],"Bundle ka total kul pcs ke barabar hona chahiye":["बंडल का जोड़ कुल पीस के बराबर होना चाहिए","Bundle total must equal total pcs"],"Adda nahi mila":["अड्डा नहीं मिला","Job not found"],"Bundle nahi mila":["बंडल नहीं मिला","Bundle not found"],"Bundle raaste mein hai — pehle \"Mila\" karo":["बंडल रास्ते में है — पहले \"मिला\" करो","Bundle is in transit — receive it first"],"Kam se kam 2 bundle chuniye":["कम से कम 2 बंडल चुनिए","Pick at least 2 bundles"],"Sirf ek hi adda ke, ek hi jagah aur ek hi process ke bundle mil sakte hain":["सिर्फ़ एक ही अड्डे के, एक ही जगह और एक ही प्रोसेस के बंडल मिल सकते हैं","Only bundles of the same job, at the same place and in the same process can be merged"],"Adda nahi mila ya band hai":["अड्डा नहीं मिला या बंद है","Job not found or closed"],"Kitne pcs taiyaar? (A / B grade)":["कितने पीस तैयार? (A / B ग्रेड)","How many pcs finished? (A / B grade)"],"Design chuniye":["डिज़ाइन चुनिए","Pick a design"],"Sample approve karein":["सैंपल मंज़ूर करें","Approve the sample"],"Rate bharein taaki hisaab sahi bane":["रेट भरें ताकि हिसाब सही बने","Fill the rates so accounts come out right"],"Jaanch lein — kisne bheja?":["जाँच लें — किसने भेजा?","Check — who sent it?"],"Kam se kam ek item daalein":["कम से कम एक आइटम डालें","Add at least one item"],"Bill nahi mila":["बिल नहीं मिला","Bill not found"],"Is bill ka return ban chuka hai — pehle use cancel karein":["इस बिल की वापसी बन चुकी है — पहले उसे रद्द करें","A return exists for this bill — cancel that first"],"Kitna maal wapas aaya?":["कितना माल वापस आया?","How many goods came back?"],"Telegram bot abhi set nahi hua (Super Admin: bot token + username)":["टेलीग्राम बॉट अभी सेट नहीं हुआ (सुपर एडमिन: बॉट टोकन + यूज़रनेम)","Telegram bot is not set up yet (Super Admin: bot token + username)"],"Bot samajh nahi paaya — ek baar baat kar lein":["बॉट समझ नहीं पाया — एक बार बात कर लें","The bot could not understand — please have a word"],"Is phone / browser par notification nahi chal sakta":["इस फ़ोन / ब्राउज़र पर नोटिफ़िकेशन नहीं चल सकता","Notifications are not supported on this phone / browser"],"Notification chalu ho gaya ✔":["नोटिफ़िकेशन चालू हो गया ✔","Notifications are on ✔"],"Ye purana record archive mein hai — ise badla nahi ja sakta":["ये पुराना रिकॉर्ड आर्काइव में है — इसे बदला नहीं जा सकता","This old record is in the archive — it cannot be changed"],"Ye saal band hokar archive ho chuka hai — is tareekh mein nayi entry nahi ho sakti":["ये साल बंद होकर आर्काइव हो चुका है — इस तारीख़ में नई एंट्री नहीं हो सकती","That year is closed and archived — no new entry can be made on this date"],"Ye pichhle saal ka balance hai — ise cancel nahi kar sakte":["ये पिछले साल का बैलेंस है — इसे रद्द नहीं कर सकते","This is last year's balance — it cannot be cancelled"],"GST lock sirf accountant (Super Admin) laga ya khol sakta hai":["GST लॉक सिर्फ़ अकाउंटेंट (सुपर एडमिन) लगा या खोल सकता है","Only the accountant (Super Admin) can set or remove the GST lock"],"Aap wahi ijaazat de sakte hain jo aapke khud ke paas hai":["आप वही इजाज़त दे सकते हैं जो आपके ख़ुद के पास है","You can give only the rights you hold yourself"],"Is user ke paas aapse zyada ijaazat hai, ise aap nahi badal sakte":["इस यूज़र के पास आपसे ज़्यादा इजाज़त है, इसे आप नहीं बदल सकते","This user holds more rights than you, so you cannot change them"],"Software ka plan aaj khatam ho raha hai":["सॉफ़्टवेयर का प्लान आज ख़त्म हो रहा है","Your software plan ends today"]};
+var SRV_PATS = [["^Is mahine \\(([\\s\\S]*?)\\) ka GST return bhara ja chuka hai — GST wali kharid na chadh sakti hai, na cancel ho sakti hai\\. Accountant se baat karein\\.$",[0],"इस महीने ({0}) का GST रिटर्न भरा जा चुका है — GST वाली ख़रीद न चढ़ सकती है, न रद्द हो सकती है। अकाउंटेंट से बात करें।","The GST return for this month ({0}) is filed — a purchase with GST cannot be entered or cancelled. Please talk to the accountant."],["^Is mahine \\(([\\s\\S]*?)\\) ka GST return bhara ja chuka hai — tax invoice na ban sakta hai, na badal sakta hai\\. Accountant se baat karein\\.$",[0],"इस महीने ({0}) का GST रिटर्न भरा जा चुका है — टैक्स इनवॉइस न बन सकता है, न बदल सकता है। अकाउंटेंट से बात करें।","The GST return for this month ({0}) is filed — a tax invoice cannot be made or changed. Please talk to the accountant."],["^Valid till ([\\s\\S]*?)\\. Kaam rukne se pehle apne software wale se baat karke plan badhwa lein\\.$",[0],"{0} तक वैध। काम रुकने से पहले अपने सॉफ़्टवेयर वाले से बात करके प्लान बढ़वा लें।","Valid till {0}. Please contact your software provider to extend the plan before work stops."],["^Software ka plan khatam ho gaya hai — abhi sirf dekh sakte hain\\. ([\\s\\S]*?) se baat karein\\.$",[0],"सॉफ़्टवेयर का प्लान ख़त्म हो गया है — अभी सिर्फ़ देख सकते हैं। {0} से बात करें।","The plan has expired — view only for now. Talk to {0}."],["^Bheje ([\\s\\S]*?) the — ([\\s\\S]*?) kaise mile\\? Zyada aaye hain toh munim se \"Bheja\" theek karwaiye$",[0,1],"भेजे {0} थे — {1} कैसे मिले? ज़्यादा आए हैं तो मुनीम से \"भेजा\" ठीक करवाइए","{0} were sent — how did {1} arrive? If more came, ask the munim to correct the \"Sent\" entry"],["^Is PR ka ([\\s\\S]*?) fabric abhi ([\\s\\S]*?) ke paas hai — pehle wapas lo ya agle PR mein use karo$",[0,1],"इस PR का {0} फ़ैब्रिक अभी {1} के पास है — पहले वापस लो या अगले PR में इस्तेमाल करो","{0} fabric of this PR is still with {1} — take it back or use it in the next PR first"],["^Ye mahina \\(([\\s\\S]*?)\\) lock hai — entry nahi badal sakti\\. Accountant se baat karein\\.$",[0],"ये महीना ({0}) लॉक है — एंट्री नहीं बदल सकती। अकाउंटेंट से बात करें।","This month ({0}) is locked — entries cannot be changed. Talk to your accountant."],["^([\\s\\S]*?) abhi raaste mein hai \\(([\\s\\S]*?) ko bheja ja chuka\\) — pehle \"Mila\" hona chahiye$",[0,1],"{0} अभी रास्ते में है ({1} को भेजा जा चुका) — पहले \"मिला\" होना चाहिए","{0} is in transit (already sent to {1}) — it must be received first"],["^Abhi ([\\s\\S]*?) pcs baaki hain \\(([\\s\\S]*?)\\) — pehle finished mein lo ya shortage tay karo$",[0,1],"अभी {0} पीस बाक़ी हैं ({1}) — पहले तैयार स्टॉक में लो या कमी तय करो","{0} pcs still pending ({1}) — move to finished or settle the shortage first"],["^Is bill ka fabric \\(([\\s\\S]*?)\\) aage issue ho chuka hai — pehle wapas lo$",[0],"इस बिल का फ़ैब्रिक ({0}) आगे दिया जा चुका है — पहले वापस लो","Fabric from this bill ({0}) has already been issued — take it back first"],["^Iske baad ([\\s\\S]*?) aur entry ho chuki hain — pehle unhe cancel karein$",[0],"इसके बाद {0} और एंट्री हो चुकी हैं — पहले उन्हें रद्द करें","{0} later entries exist — cancel those first"],["^Is karigar ke paas abhi ([\\s\\S]*?) bundle pade hain — pehle wapas lo$",[0],"इस कारीगर के पास अभी {0} बंडल पड़े हैं — पहले वापस लो","This karigar still holds {0} bundles — take them back first"],["^([\\s\\S]*?) ne ([\\s\\S]*?) pcs mila bola; ([\\s\\S]*?) se bheja kisne\\? Jaanch lein\\.$",[0,1,2],"{0} ने {1} पीस मिला बोला; {2} से भेजा किसने? जाँच लें।","{0} says {1} pcs received; who sent them from {2}? Please check."],["^Dono taraf ka total barabar hona chahiye \\(([\\s\\S]*?) ≠ ([\\s\\S]*?)\\)$",[0,1],"दोनों तरफ़ का जोड़ बराबर होना चाहिए ({0} ≠ {1})","Both sides must total the same ({0} ≠ {1})"],["^Size ka total \\(([\\s\\S]*?)\\) A\\-grade pcs \\(([\\s\\S]*?)\\) ke barabar ho$",[0,1],"साइज़ का जोड़ ({0}) A-ग्रेड पीस ({1}) के बराबर हो","Size total ({0}) must equal A-grade pcs ({1})"],["^Aapke paas is kaam ki permission nahi hai \\(([\\s\\S]*?)\\)$",[0],"आपके पास इस काम की इजाज़त नहीं है ({0})","You do not have permission for this ({0})"],["^Ye suvidha is shop ke liye chalu nahi hai \\(([\\s\\S]*?)\\)$",[0],"ये सुविधा इस शॉप के लिए चालू नहीं है ({0})","This feature is not enabled for this shop ({0})"],["^([\\s\\S]*?) ab active nahi hai \\(band / merge ho chuka\\)$",[0],"{0} अब चालू नहीं है (बंद / मर्ज हो चुका)","{0} is no longer active (closed / merged)"],["^([\\s\\S]*?) pcs ([\\s\\S]*?) din se raaste mein — \"Mila\" nahi hua$",[0,1],"{0} पीस {1} दिन से रास्ते में — \"मिला\" नहीं हुआ","{0} pcs in transit for {1} days — not yet received"],["^Size ka total \\(([\\s\\S]*?)\\) aur kul pcs \\(([\\s\\S]*?)\\) alag hain$",[0,1],"साइज़ का जोड़ ({0}) और कुल पीस ({1}) अलग हैं","Size total ({0}) and total pcs ({1}) differ"],["^Ye shop abhi band hai — ([\\s\\S]*?) se baat karein$",[0],"ये शॉप अभी बंद है — {0} से बात करें","This shop is currently suspended — talk to {0}"],["^([\\s\\S]*?) mein sirf ([\\s\\S]*?) pcs hain \\(([\\s\\S]*?) nahi bhej sakte\\)$",[0,1,2],"{0} में सिर्फ़ {1} पीस हैं ({2} नहीं भेज सकते)","{0} has only {1} pcs (cannot send {2})"],["^Software ka plan ([\\s\\S]*?) din mein khatam hoga$",[0],"सॉफ़्टवेयर का प्लान {0} दिन में ख़त्म होगा","Your software plan ends in {0} days"],["^Ye setting lock hai — ([\\s\\S]*?) se baat karein$",[0],"ये सेटिंग लॉक है — {0} से बात करें","This setting is locked — talk to {0}"],["^Shop \"([\\s\\S]*?)\" nahi mila — link check karein$",[0],"शॉप \"{0}\" नहीं मिली — लिंक जाँचें","Shop \"{0}\" not found — check the link"],["^([\\s\\S]*?) ne ([\\s\\S]*?) bheje, ([\\s\\S]*?) ko ([\\s\\S]*?) mile\\. Faisla karein\\.$",[0,1,2,3],"{0} ने {1} भेजे, {2} को {3} मिले। फ़ैसला करें।","{0} sent {1}, {2} received {3}. Please decide."],["^Shortage ([\\s\\S]*?) pcs · ([\\s\\S]*?) · ₹([\\s\\S]*?) — baat karni hai$",[0,1,2],"कमी {0} पीस · {1} · ₹{2} — बात करनी है","Shortage {0} pcs · {1} · ₹{2} — wants to talk"],["^Tukdon ka total ([\\s\\S]*?) hona chahiye \\(abhi ([\\s\\S]*?)\\)$",[0,1],"टुकड़ों का जोड़ {0} होना चाहिए (अभी {1})","Parts must total {0} (now {1})"],["^Voucher balance nahi hua \\(Dr ([\\s\\S]*?) ≠ Cr ([\\s\\S]*?)\\)$",[0,1],"वाउचर बैलेंस नहीं हुआ (Dr {0} ≠ Cr {1})","Voucher does not balance (Dr {0} ≠ Cr {1})"],["^Is PR mein ([\\s\\S]*?) ke paas sirf ([\\s\\S]*?) ([\\s\\S]*?) bacha hai$",[0,1,2],"इस PR में {0} के पास सिर्फ़ {1} {2} बचा है","In this PR {0} has only {1} {2} left"],["^([\\s\\S]*?) mein ([\\s\\S]*?) ka sirf ([\\s\\S]*?) ([\\s\\S]*?) bacha hai \\(maanga ([\\s\\S]*?)\\)$",[0,1,2,3,4],"{0} में {1} का सिर्फ़ {2} {3} बचा है (माँगा {4})","{0} has only {2} {3} of {1} left (asked {4})"],["^([\\s\\S]*?) ka sample r([\\s\\S]*?) approve / reject karein$",[0,1],"{0} का सैंपल r{1} मंज़ूर / नामंज़ूर करें","Approve / reject {0}'s sample r{1}"],["^([\\s\\S]*?)dukaan par sirf ([\\s\\S]*?) pcs hain \\(maange ([\\s\\S]*?)\\)([\\s\\S]*?)$",[0,1,2,3],"{0}दुकान पर सिर्फ़ {1} पीस हैं (माँगे {2}){3}","{0}only {1} pcs at the shop (asked {2}){3}"],["^([\\s\\S]*?): ([\\s\\S]*?) beche the, ([\\s\\S]*?) pehle wapas aa chuke$",[0,1,2],"{0}: {1} बेचे थे, {2} पहले वापस आ चुके","{0}: {1} sold, {2} already returned"],["^Fabric stock kam hai \\(([\\s\\S]*?) bacha hai\\)$",[0],"फ़ैब्रिक स्टॉक कम है ({0} बचा है)","Not enough fabric in stock ({0} left)"],["^\"([\\s\\S]*?)\" — ye label / number nahi mila$",[0],"\"{0}\" — ये लेबल / नंबर नहीं मिला","\"{0}\" — label / number not found"],["^([\\s\\S]*?)Ye maal aapke paas darj nahi hai$",[0],"{0}ये माल आपके पास दर्ज नहीं है","{0}These goods are not recorded with you"],["^Shop ka database nahi khula: ([\\s\\S]*?)$",[0],"शॉप का डेटाबेस नहीं खुला: {0}","Could not open the shop database: {0}"],["^Ye pehle hi darj hai \\(([\\s\\S]*?) mila\\)$",[0],"ये पहले ही दर्ज है ({0} मिला)","Already recorded ({0} received)"],["^([\\s\\S]*?) · ([\\s\\S]*?) — aane par \"Mila\" karein$",[0,1],"{0} · {1} — आने पर \"मिला\" करें","{0} · {1} — tap \"Received\" when it arrives"],["^Design code \"([\\s\\S]*?)\" pehle se hai$",[0],"डिज़ाइन कोड \"{0}\" पहले से है","Design code \"{0}\" already exists"],["^([\\s\\S]*?) mile, ([\\s\\S]*?) baaki \\(raaste mein\\)$",[0,1],"{0} मिले, {1} बाक़ी (रास्ते में)","{0} received, {1} pending (in transit)"],["^([\\s\\S]*?) · approve / reject karein$",[0],"{0} · मंज़ूर / नामंज़ूर करें","{0} · approve / reject"],["^Maal pehle se ([\\s\\S]*?) ke paas hai$",[0],"माल पहले से {0} के पास है","The goods are already with {0}"],["^Ye maal ([\\s\\S]*?) ko bheja gaya hai$",[0],"ये माल {0} को भेजा गया है","These goods were sent to {0}"],["^([\\s\\S]*?) · ([\\s\\S]*?) pcs — paisa tay karein$",[0,1],"{0} · {1} पीस — पैसा तय करें","{0} · {1} pcs — set the amount"],["^([\\s\\S]*?) maal bina \"Bheja\" ke mila$",[0],"{0} माल बिना \"भेजा\" के मिला","{0} lots received without a \"Sent\" entry"],["^Finished stock kam hai: ([\\s\\S]*?)([\\s\\S]*?)$",[0,1],"तैयार स्टॉक कम है: {0}{1}","Not enough finished stock: {0}{1}"],["^Bina \"Bheja\" ke mila — ([\\s\\S]*?)$",[0],"बिना \"भेजा\" के मिला — {0}","Received without a \"Sent\" entry — {0}"],["^([\\s\\S]*?) kaam ka rate nahi laga$",[0],"{0} काम का रेट नहीं लगा","{0} jobs have no rate"],["^([\\s\\S]*?) pcs due · ([\\s\\S]*?) aaye · ([\\s\\S]*?) din$",[0,1,2],"{0} पीस बाक़ी · {1} आए · {2} दिन","{0} pcs due · {1} received · {2} days"],["^([\\s\\S]*?) pcs · ([\\s\\S]*?) · uthwa lijiye$",[0,1],"{0} पीस · {1} · उठवा लीजिए","{0} pcs · {1} · please collect"],["^([\\s\\S]*?) din se khabar nahi$",[0],"{0} दिन से ख़बर नहीं","No update for {0} days"],["^Ledger nahi mila: ([\\s\\S]*?)$",[0],"खाता नहीं मिला: {0}","Ledger not found: {0}"],["^Ye PR ([\\s\\S]*?) ke naam hai$",[0],"ये PR {0} के नाम है","This PR belongs to {0}"],["^([\\s\\S]*?) → ([\\s\\S]*?) · faisla baaki$",[0,1],"{0} → {1} · फ़ैसला बाक़ी","{0} → {1} · decision pending"],["^([\\s\\S]*?) · approve karein$",[0],"{0} · मंज़ूर करें","{0} · approve"],["^Unknown action: ([\\s\\S]*?)$",[0],"अनजान एक्शन: {0}","Unknown action: {0}"],["^([\\s\\S]*?): ([\\s\\S]*?) pcs taiyaar ✔$",[0,1],"{0}: {1} पीस तैयार ✔","{0}: {1} pcs ready ✔"],["^Urgent — ([\\s\\S]*?) · ([\\s\\S]*?) pcs([\\s\\S]*?)$",[0,1,2],"अर्जेंट — {0} · {1} पीस{2}","Urgent — {0} · {1} pcs{2}"],["^\"([\\s\\S]*?)\" pehle se hai$",[0],"\"{0}\" पहले से है","\"{0}\" already exists"],["^([\\s\\S]*?): kaam poora — ([\\s\\S]*?)$",[0,1],"{0}: काम पूरा — {1}","{0}: work done — {1}"],["^([\\s\\S]*?) ko aapatti hai$",[0],"{0} को आपत्ति है","{0} objects"],["^([\\s\\S]*?) \\(Telegram\\): \"([\\s\\S]*?)\"$",[0,1],"{0} (टेलीग्राम): \"{1}\"","{0} (Telegram): \"{1}\""],["^([\\s\\S]*?) ne ([\\s\\S]*?) pcs bheje$",[0,1],"{0} ने {1} पीस भेजे","{0} sent {1} pcs"],["^Sample aaya — ([\\s\\S]*?)$",[0],"सैंपल आया — {0}","Sample arrived — {0}"],["^([\\s\\S]*?): rate likhein$",[0],"{0}: रेट लिखें","{0}: enter the rate"],["^([\\s\\S]*?) pcs kam — ([\\s\\S]*?)$",[0,1],"{0} पीस कम — {1}","{0} pcs short — {1}"],["^([\\s\\S]*?) · ([\\s\\S]*?) pcs kam$",[0,1],"{0} · {1} पीस कम","{0} · {1} pcs short"],["^([\\s\\S]*?) · naam pe$",[0],"{0} · नाम पे","{0} · on account"],["^([\\s\\S]*?) chuniye$",[0],"{0} चुनिए","Pick {0}"],["^Parchi ₹([\\s\\S]*?)([\\s\\S]*?)$",[0,1],"पर्ची ₹{0}{1}","Parchi ₹{0}{1}"],["^([\\s\\S]*?) ke naam$",[0],"{0} के नाम","charged to {0}"],["^([\\s\\S]*?): ([\\s\\S]*?) mila([\\s\\S]*?)$",[0,1,2],"{0}: {1} मिला{2}","{0}: {1} received{2}"]];
 var SRV_RX_ = null;
 function tr_(s, lang) {
   lang = lang || REQ_LANG;
@@ -369,13 +399,17 @@ var SCHEMA = {
   Profile: ['module', 'enabled', 'locked', 'updated_at', 'updated_by'],
   Users: ['id', 'username', 'name', 'pass_hash', 'salt', 'role', 'permissions', 'email', 'mobile', 'party_id', 'lang', 'active', 'created_at', 'last_login'],
   Sessions: ['token', 'user_id', 'created_at', 'expires_at', 'device'],
-  Sequences: ['series', 'prefix', 'next_no', 'fy', 'pad'],
+  DocMeta: ['key', 'doc_type', 'doc_id', 'no', 'series', 'payload_json', 'updated_at'],
+  DocHidden: ['key', 'doc_type', 'doc_id', 'no', 'at'],
+  Sequences: ['series', 'prefix', 'next_no', 'fy', 'pad', 'suffix', 'check'],
+  PartnerShare: ['ledger_id', 'share_pct', 'salary_monthly', 'updated_at'],
+  ProfitShares: ['id', 'date', 'from_date', 'to_date', 'net_profit', 'interest_total', 'salary_total', 'divisible', 'rows_json', 'status', 'notes', 'created_at', 'created_by'],
   // ---- masters ----
   Parties: ['id', 'type', 'kind', 'name', 'mobile', 'gstin', 'state_code', 'address', 'city', 'processes', 'issue_mode', 'lang', 'telegram_chat_id', 'link_code', 'active', 'notes', 'created_at', 'created_by'],
   Processes: ['id', 'code', 'name', 'name_hi', 'name_en', 'seq', 'in_house', 'rate_basis', 'default_rate', 'std_days', 'sac', 'gst_rate', 'active'],
   GarmentTypes: ['id', 'code', 'name', 'name_hi', 'size_mode', 'size_set', 'components', 'fabric_unit', 'std_avg', 'route', 'sampling', 'hsn', 'active'],
   Designs: ['id', 'code', 'name', 'garment_type', 'photo', 'size_set', 'components', 'std_avg', 'route', 'sale_price', 'hsn', 'active', 'created_at', 'created_by'],
-  RateCards: ['id', 'party_id', 'process', 'design_id', 'garment_type', 'basis', 'rate', 'valid_from', 'active', 'created_at', 'created_by'],
+  RateCards: ['id', 'party_id', 'process', 'design_id', 'garment_type', 'basis', 'rate', 'valid_from', 'active', 'created_at', 'created_by', 'adda_id', 'adda_code'],
   Items: ['id', 'name', 'category', 'unit', 'hsn', 'gst_rate', 'active'],
   // ---- fabric ----
   FabricLots: ['id', 'code', 'date', 'item_id', 'item_name', 'supplier_id', 'supplier_name', 'purchase_id', 'unit', 'width', 'shade', 'qty_in', 'rate', 'notes', 'created_at', 'created_by'],
@@ -398,7 +432,7 @@ var SCHEMA = {
   JobWork: ['id', 'date', 'party_id', 'adda_id', 'bundle_id', 'handover_id', 'process', 'qty', 'rate', 'basis', 'amount', 'status', 'notes', 'created_at'],
   Parchi: ['id', 'date', 'party_id', 'supplier_id', 'supplier_name', 'amount', 'photo', 'hash', 'pr_id', 'adda_id', 'paid_by', 'status', 'decided_by', 'decided_at', 'notes', 'source', 'created_at', 'created_by'],
   Purchases: ['id', 'no', 'date', 'supplier_id', 'supplier_name', 'bill_no', 'bill_date', 'kind', 'taxable', 'cgst', 'sgst', 'igst', 'round_off', 'total', 'lines_json', 'status', 'notes', 'created_at', 'created_by'],
-  Sales: ['id', 'no', 'date', 'doc_type', 'party_id', 'cust_name', 'cust_mobile', 'cust_gstin', 'cust_state', 'cust_address', 'taxable', 'cgst', 'sgst', 'igst', 'round_off', 'total', 'lines_json', 'transport', 'ref_id', 'status', 'notes', 'created_at', 'created_by'],
+  Sales: ['id', 'no', 'date', 'doc_type', 'party_id', 'cust_name', 'cust_mobile', 'cust_gstin', 'cust_state', 'cust_address', 'taxable', 'cgst', 'sgst', 'igst', 'round_off', 'total', 'lines_json', 'transport', 'ref_id', 'status', 'notes', 'created_at', 'created_by', 'pdf_url'],
   Payments: ['id', 'no', 'date', 'kind', 'party_id', 'party_name', 'amount', 'ledger_id', 'ledger_name', 'ref_no', 'notes', 'status', 'created_at', 'created_by'],
   Bills: ['id', 'party_id', 'side', 'bill_type', 'ref_id', 'bill_no', 'date', 'amount', 'settled', 'status'],
   Ledgers: ['id', 'name', 'group', 'kind', 'party_id', 'opening', 'active', 'created_at'],
@@ -413,11 +447,12 @@ var SCHEMA = {
   ArchiveFiles: ['id', 'fy', 'part', 'file_id', 'rows', 'created_at'],
   ArchiveIndex: ['id', 'kind', 'code', 'fy', 'date', 'title', 'sub', 'qty', 'party_id'],
   // ---- master-only (console) ----
-  Clients: ['id', 'code', 'name', 'owner', 'mobile', 'city', 'garment_types', 'plan', 'status', 'valid_till', 'sheet_id', 'sheet_url', 'notes', 'created_at'],
+  Clients: ['id', 'code', 'name', 'owner', 'mobile', 'city', 'garment_types', 'plan', 'status', 'valid_till', 'sheet_id', 'sheet_url', 'notes', 'created_at', 'last_seen', 'usage_json'],
+  ClientBilling: ['id', 'client_code', 'date', 'kind', 'amount', 'mode', 'notes', 'valid_till', 'void', 'created_at', 'created_by'],
   PushSubs: ['id', 'endpoint', 'user_id', 'party_id', 'role', 'device', 'created_at', 'updated_at', 'fails'],
   TelegramMap: ['chat_id', 'shop', 'party_id', 'user_id', 'name', 'lang', 'state_json', 'linked_at', 'active']
 };
-var MASTER_ONLY = { Clients: 1, TelegramMap: 1 };
+var MASTER_ONLY = { Clients: 1, TelegramMap: 1, ClientBilling: 1 };
 
 function applySchema_(ss, clientDb) {
   Object.keys(SCHEMA).forEach(function (name) {
@@ -467,7 +502,7 @@ function seedDefaults_(o) {
     score_w_ontime: '25', score_w_quality: '20', score_w_shortage: '20', score_w_fabric: '15', score_w_cost: '10', score_w_updates: '5', score_w_urgent: '5',
     license_status: 'active', license_valid_till: '', license_plan: 'professional',
     theme_primary: '', theme_dark: '', theme_accent: '', theme_mode: '', logo: '',
-    bank_name: '', bank_account: '', bank_ifsc: '', upi_id: '', invoice_terms: 'Goods once sold will not be taken back. Subject to local jurisdiction.',
+    bank_name: '', bank_account: '', bank_ifsc: '', upi_id: '', invoice_terms: '', challan_terms: '', statement_note: '',
     tally_company: '', hot_months: '12', archive_enabled: 'true',
     tg_bot_username: '', ai_enabled: 'false', ai_model: 'gemini-3.5-flash-lite',
     qr_secret: Utilities.getUuid().replace(/-/g, ''), setup_done: 'false'
@@ -490,9 +525,21 @@ function randomPassword_() { var a = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTU
  * ONE-CLICK SETUP — run this once from the Apps Script editor. Makes the database, the Super Admin login (password shown in the log below),
  * the timers, and the notification keys. Safe to run again (it only adds what is missing).
  */
+/** Backend update ke baad: har client ki Sheet mein naye tab aur naye column jod deta hai. Purana data nahi chhedta. */
+function upgradeClients() {
+  var done = [], bad = [];
+  Db.all('Clients').forEach(function (c) {
+    if (!c.sheet_id) return;
+    try { applySchema_(SpreadsheetApp.openById(c.sheet_id), true); done.push(c.code); } catch (e) { bad.push(c.code + ': ' + e); }
+  });
+  try { SpreadsheetApp.flush(); } catch (e2) { }
+  Logger.log('Client sheets update: ' + (done.join(', ') || 'koi client nahi') + (bad.length ? ' · NAHI HUE: ' + bad.join(' | ') : ''));
+  return { done: done, bad: bad };
+}
 function setupAll() {
   setupDatabase();
   createSuperAdmin();
+  try { upgradeClients(); } catch (e0) { Logger.log('Client sheets update nahi hue: ' + e0); }
   try { installTriggers(); } catch (e) { Logger.log('Trigger nahi lage: ' + e); }
   try { Push.keys(); Logger.log('Notification keys taiyaar.'); } catch (e2) { Logger.log('Notification keys nahi bane: ' + e2); }
   Logger.log('✔ SAB TAIYAAR. Ab: Deploy ▸ New deployment ▸ Web app (Execute as: Me · Who has access: Anyone) ▸ Deploy.');
@@ -545,6 +592,8 @@ function nightWork_() {
       try { Notify.digest(); } catch (e) { console.error(code + ' digest: ' + e); }
       try { Archive.run({ months: months, budgetMs: Math.max(20000, 250000 - (Date.now() - t0)) }); } catch (e) { console.error(code + ' archive: ' + e); }
       try { Admin.backup(); } catch (e) { console.error(code + ' backup: ' + e); }
+      try { Admin.licenceRemind(); } catch (e) { console.error(code + ' licence: ' + e); }
+      try { Biz.usageNight(); } catch (e) { console.error(code + ' usage: ' + e); }
       done.push(code || 'master');
     } catch (e2) { console.error((code || 'master') + ': ' + e2); }
     Db.clearCache();
@@ -555,7 +604,7 @@ function nightWork_() {
 function minuteJob() {
   try { if (parseJson_(PropertiesService.getScriptProperties().getProperty('NIGHT_QUEUE'), []).length) { nightWork_(); return; } } catch (e0) { console.error('night queue: ' + e0); }
   try { Telegram.poll(); } catch (e) { console.error('tg poll: ' + e); }
-  Tenant.each(function () { try { Notify.flush(); } catch (e) { console.error('outbox: ' + e); } });
+  Tenant.each(function () { try { Notify.flush(true); } catch (e) { console.error('outbox: ' + e); } });
 }
 
 
@@ -565,13 +614,16 @@ function minuteJob() {
  * Profile — per-client module switches. Locked modules are HIDDEN in the app and REJECTED on the server; only Super Admin can lock/unlock.
  */
 var Auth = (function () {
-  var PERMS = ['entry', 'fabric', 'purchase', 'approve', 'money', 'reports', 'masters', 'rates', 'sale', 'accounts', 'gst', 'users', 'settings', 'delete', 'console'];
+  var PERMS = ['entry', 'fabric', 'purchase', 'approve', 'money', 'reports', 'masters', 'rates', 'sale', 'accounts', 'gst', 'users', 'settings', 'delete', 'console', 'lock', 'doc_edit', 'doc_cancel', 'doc_delete'];
+  /** console = clients / licence / module lock; gst = GST summary, ITC-04, Tally export; lock = GST lock lagana / kholna. Ye teeno sirf Super Admin deta ya hataata hai. */
+  var ADMIN_ONLY = ['console', 'gst', 'lock', 'doc_edit', 'doc_cancel', 'doc_delete'];
+  var GRANT = ['gst', 'lock', 'doc_edit', 'doc_cancel', 'doc_delete'];      // ye ijaazat sirf Super Admin kisi user ko deta ya wapas leta hai
   var ROLE_DEFAULTS = {
     super_admin: PERMS.slice(),
-    owner: ['entry', 'fabric', 'purchase', 'approve', 'money', 'reports', 'masters', 'rates', 'sale', 'accounts', 'gst', 'users', 'settings', 'delete'],
+    owner: ['entry', 'fabric', 'purchase', 'approve', 'money', 'reports', 'masters', 'rates', 'sale', 'accounts', 'users', 'settings', 'delete'],
     manager: ['entry', 'fabric', 'purchase', 'approve', 'reports', 'masters', 'rates', 'sale'],
     munim: ['entry', 'fabric', 'purchase', 'masters', 'sale'],
-    accountant: ['reports', 'money', 'accounts', 'gst', 'sale', 'purchase'],
+    accountant: ['reports', 'money', 'accounts', 'sale', 'purchase'],
     karigar: []
   };
   function hash(password, salt) { return sha_(salt + ':' + password); }
@@ -601,6 +653,7 @@ var Auth = (function () {
     if (!user || user.role === 'super_admin') user = masterAdmin_(username) || user;
     if (!user || String(user.active) === 'false' || hash(String(p.password || ''), user.salt) !== user.pass_hash) { throttle_(username, true); throw apiError_('Username / PIN galat hai', 401); }
     throttle_(username, false);
+    try { Biz.touch(user); } catch (eT) { }                // Console: is client ne aakhri baar kab login kiya
     if (user.role === 'karigar') Profile.require('karigar_app');
     var hours = user.role === 'karigar' ? (num_(Db.setting('karigar_session_days', '30')) || 30) * 24 : (num_(Db.setting('session_hours', '24')) || 24);
     var token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
@@ -611,14 +664,17 @@ var Auth = (function () {
     return boot_(user, token);
   }
   function boot_(user, token) {
-    return { token: token, user: publicUser(user), settings: publicSettings(), profile: Profile.map(), licence: Tenant.licence(), version: PRODUCT.version };
+    return { token: token, user: publicUser(user), settings: publicSettings(), profile: Profile.map(), licence: Tenant.licence(), version: PRODUCT.version, words: Words.def() };
   }
   function me(ctx) { return boot_(ctx.user, ctx.token); }
-  function logout(ctx) { if (ctx.token) { try { Db.updateBy('Sessions', 'token', ctx.token, { expires_at: nowIso_() }); } catch (e) { } } return { ok: true }; }
+  function logout(ctx) { if (ctx.token) { try { Db.updateBy('Sessions', 'token', ctx.token, { expires_at: nowIso_() }); } catch (e) { } try { CacheService.getScriptCache().remove('gfses_' + Db.ss().getId().slice(-12) + '_' + ctx.token); } catch (e2) { } } return { ok: true }; }
   function userFromToken(token) {
     if (!token) return null;
-    var s = Db.findOne('Sessions', 'token', token);
-    if (!s || String(s.expires_at) < nowIso_()) return null;
+    // Sessions tab har request par padhna dheema hai: token ka jawab 10 minute cache mein rehta hai (logout par turant hat jaata hai)
+    var ck = 'gfses_' + Db.ss().getId().slice(-12) + '_' + token, cache = CacheService.getScriptCache(), s = null, hit = cache.get(ck);
+    if (hit) { try { s = JSON.parse(hit); } catch (e) { s = null; } }
+    if (!s) { s = Db.findOne('Sessions', 'token', token); if (!s) return null; try { cache.put(ck, JSON.stringify({ user_id: s.user_id, expires_at: s.expires_at }), 600); } catch (e2) { } }
+    if (String(s.expires_at) < nowIso_()) return null;
     var u = Db.byId('Users', s.user_id);
     if (!u || String(u.active) === 'false') return null;
     return u;
@@ -626,18 +682,29 @@ var Auth = (function () {
   function perms(user) { var p = parseJson_(user.permissions, []); return (p && p.length) ? p : (ROLE_DEFAULTS[user.role] || []); }
   function can(user, perm) { return !!user && (user.role === 'super_admin' || perms(user).indexOf(perm) >= 0); }
   function require(user, perm) { if (!can(user, perm)) throw apiError_('Aapke paas is kaam ki permission nahi hai (' + perm + ')', 403); }
-  function publicUser(u) { return { id: u.id, username: u.username, name: u.name, role: u.role, permissions: perms(u), email: u.email, mobile: u.mobile, party_id: u.party_id, lang: u.lang || '' }; }
+  function publicUser(u) { return { id: u.id, username: u.username, name: u.name, role: u.role, permissions: perms(u), email: u.email, mobile: u.mobile, party_id: u.party_id, lang: u.lang || '', active: !(u.active === false || String(u.active) === 'false') }; }
   function publicSettings() { var m = Db.settingsMap(), out = {}; Object.keys(m).forEach(function (k) { if (k.indexOf('secret') < 0) out[k] = m[k]; }); out.tg_ready = prop_('TG_BOT_TOKEN') ? 'true' : 'false'; out.ai_ready = prop_('GEMINI_API_KEY') ? 'true' : 'false'; return out; }
 
-  function listUsers(ctx) { return Db.all('Users').filter(function (u) { return u.role !== 'karigar'; }).map(publicUser).map(function (u, i) { return u; }); }
+  /** Software company ka login (super admin) har dukaan mein rehta hai taaki support login kar sake — dukaan ke log use na dekhte hain na chhed sakte hain. */
+  function listUsers(ctx) { var mine = ctx.user.role === 'super_admin'; return Db.all('Users').filter(function (u) { return u.role !== 'karigar' && (mine || u.role !== 'super_admin'); }).map(publicUser); }
+  /** Dukaan ka user sirf wahi ijaazat de sakta hai jo uske khud ke paas hai, aur apne se upar wale user ko badal nahi sakta. */
+  function within_(list, mine) { return list.every(function (k) { return mine.indexOf(k) >= 0; }); }
   function saveUser(ctx, p) {
     var role = p.role || 'munim';
     if (!ROLE_DEFAULTS[role] || role === 'karigar') throw apiError_('Role galat hai');
     if (role === 'super_admin' && ctx.user.role !== 'super_admin') throw apiError_('Sirf Super Admin hi Super Admin bana sakta hai', 403);
-    var permsArr = Array.isArray(p.permissions) && p.permissions.length ? p.permissions.filter(function (x) { return PERMS.indexOf(x) >= 0 && (x !== 'console' || ctx.user.role === 'super_admin'); }) : [];
+    var permsArr = Array.isArray(p.permissions) && p.permissions.length ? p.permissions.filter(function (x) { return PERMS.indexOf(x) >= 0 && (ADMIN_ONLY.indexOf(x) < 0 || ctx.user.role === 'super_admin'); }) : [];
+    if (ctx.user.role === 'super_admin' && role !== 'super_admin' && GRANT.some(function (k) { return p[k] !== undefined; })) {     // Super Admin: GST summary + Tally, aur GST lock ka haq dena / wapas lena
+      var was = p.id ? perms(Db.byId('Users', p.id) || { role: role, permissions: '' }) : [], want = {};
+      GRANT.forEach(function (k) { want[k] = p[k] === undefined ? was.indexOf(k) >= 0 : (p[k] === true || String(p[k]) === 'true'); });
+      var base = (permsArr.length ? permsArr : ROLE_DEFAULTS[role]).filter(function (x) { return GRANT.indexOf(x) < 0; });
+      permsArr = GRANT.some(function (k) { return want[k]; }) ? base.concat(GRANT.filter(function (k) { return want[k]; })) : (permsArr.length ? base : []);
+    } else if (p.id && ctx.user.role === 'super_admin' && !permsArr.length) { var keep = Db.byId('Users', p.id); if (keep && role === keep.role) permsArr = parseJson_(keep.permissions, []) || []; }
+    var isSuper = ctx.user.role === 'super_admin', mine = perms(ctx.user);
+    if (!isSuper && !within_(permsArr.length ? permsArr : ROLE_DEFAULTS[role], mine)) throw apiError_('Aap wahi ijaazat de sakte hain jo aapke khud ke paas hai', 403);
     if (p.id) {
-      var before = Db.byId('Users', p.id); if (!before) throw apiError_('User nahi mila', 404);
-      if (before.role === 'super_admin' && ctx.user.role !== 'super_admin') throw apiError_('Super Admin ko sirf Super Admin badal sakta hai', 403);
+      var before = Db.byId('Users', p.id); if (!before || (before.role === 'super_admin' && !isSuper)) throw apiError_('User nahi mila', 404);
+      if (!isSuper && !within_(perms(before), mine)) throw apiError_('Is user ke paas aapse zyada ijaazat hai, ise aap nahi badal sakte', 403);
       var patch = { name: p.name || before.name, role: role, permissions: permsArr.length ? JSON.stringify(permsArr) : '', email: p.email || '', mobile: p.mobile || '', active: p.active !== false && String(p.active) !== 'false' };
       if (p.password) { if (String(p.password).length < 4) throw apiError_('Password kam se kam 4 akshar'); var salt = Utilities.getUuid(); patch.salt = salt; patch.pass_hash = hash(p.password, salt); }
       var after = Db.update('Users', p.id, patch);
@@ -696,16 +763,18 @@ var Profile = (function () {
     sampling: [false, 'Sample pehle (sample-first)'], size_wise: [false, 'Size-wise ginti'], components: [false, '2/3-piece set (components)'],
     debit_mode: [true, 'Fabric naam pe (debit)'], external_fabric: [true, 'Bahar pada fabric ledger'], parchi: [true, 'Parchi (market kharid)'], urgent: [true, 'Urgent request'],
     costing: [true, 'Costing per piece'], scorecard: [true, 'Karigar scorecard'],
-    sales: [true, 'Sales billing'], accounting: [true, 'Accounting (ledger, cash/bank, P&L)'], gst: [false, 'GST (challan, ITC-04, tax invoice)'], tally: [true, 'Tally XML export'], ai: [false, 'AI (free text / photo samajhna)']
+    sales: [true, 'Sales billing'], accounting: [true, 'Accounting (ledger, cash/bank, P&L)'], gst: [false, 'GST (challan, ITC-04, tax invoice)'], tally: [true, 'Tally XML export'], ai: [false, 'AI (free text / photo samajhna)'], doc_edit: [false, 'Bill / voucher edit karna'], doc_cancel: [false, 'Bill / voucher cancel karna'], doc_delete: [false, 'Aakhri bill / voucher delete karna'], partner_share: [false, 'Partner ka munafa batwara (hissa, byaaj, salary)'], bill_pdf: [false, 'Bill ka PDF Drive mein aur email'], custom_words: [true, 'Apne shabd (dukaan apne naam rakhe)']
   };
+  /** Ye suvidha har dukaan mein band aur LOCK se shuru hoti hain. Sirf Super Admin Console se kholta hai. */
+  var ADMIN = { doc_edit: 1, doc_cancel: 1, doc_delete: 1 };
   function seed() {
     var have = Db.index('Profile', 'module'), rows = [];
-    Object.keys(MODULES).forEach(function (m) { if (!have[m]) rows.push({ module: m, enabled: MODULES[m][0], locked: false, updated_at: nowIso_(), updated_by: 'system' }); });
+    Object.keys(MODULES).forEach(function (m) { if (!have[m]) rows.push({ module: m, enabled: MODULES[m][0], locked: !!ADMIN[m], updated_at: nowIso_(), updated_by: 'system' }); });
     if (rows.length) Db.appendRows('Profile', rows);
   }
   function map() {
     var out = {}, rows = Db.index('Profile', 'module');
-    Object.keys(MODULES).forEach(function (m) { var r = rows[m]; out[m] = { on: r ? (bool_(r.enabled) && !bool_(r.locked)) : MODULES[m][0], locked: r ? bool_(r.locked) : false, label: MODULES[m][1] }; });
+    Object.keys(MODULES).forEach(function (m) { var r = rows[m]; out[m] = { on: r ? (bool_(r.enabled) && !bool_(r.locked)) : MODULES[m][0], locked: r ? bool_(r.locked) : !!ADMIN[m], label: MODULES[m][1], admin: !!ADMIN[m] }; });
     return out;
   }
   function on(m) { var r = Db.findOne('Profile', 'module', m); if (!r) return MODULES[m] ? MODULES[m][0] : true; return bool_(r.enabled) && !bool_(r.locked); }
@@ -715,9 +784,11 @@ var Profile = (function () {
     var changes = [];
     (p.modules || [p]).forEach(function (x) {
       if (!MODULES[x.module]) return;
-      var r = Db.findOne('Profile', 'module', x.module) || { module: x.module, enabled: MODULES[x.module][0], locked: false };
+      var r = Db.findOne('Profile', 'module', x.module) || { module: x.module, enabled: MODULES[x.module][0], locked: !!ADMIN[x.module] };
       var isSuper = ctx.user.role === 'super_admin', patch = { module: x.module, updated_at: nowIso_(), updated_by: ctx.user.username };
       if ('locked' in x) { if (!isSuper) throw apiError_('Lock sirf Super Admin laga / hata sakta hai', 403); patch.locked = !!x.locked; }
+      if (ADMIN[x.module] && !isSuper) throw apiError_('Ye suvidha sirf ' + PRODUCT.name + ' ki taraf se chalu hoti hai', 403);
+      if (!('locked' in x) && ADMIN[x.module] && !Db.findOne('Profile', 'module', x.module)) patch.locked = true;
       if ('enabled' in x) { if (bool_(r.locked) && !isSuper) throw apiError_('Ye setting lock hai — ' + PRODUCT.name + ' se baat karein', 403); patch.enabled = !!x.enabled; }
       Db.upsertBy('Profile', 'module', patch);
       changes.push(patch);
@@ -805,6 +876,35 @@ var Templates = (function () {
    * Apply one or more garment types to the CURRENT shop DB. Idempotent: adds what is missing, never deletes what the shop already changed.
    * Called automatically at provisioning and from Settings ▸ "Garment type jodo".
    */
+  /**
+   * Chhapne wale kaagaz ki likhawat (bill, challan / parchi, statement) jo naye client ko pehle se bhari milti hai — garment type ke hisaab se.
+   * Maalik Settings mein badal sakta hai. Kaagaz English mein chhapte hain, isliye ye bhi English mein hai. Har line = ek point.
+   */
+  var OLD_INVOICE_TERMS = 'Goods once sold will not be taken back. Subject to local jurisdiction.';
+  function docDefaults(codes, shopName, city) {
+    codes = codes || [];
+    var has = function (list) { return codes.some(function (c) { return list.indexOf(c) >= 0; }); };
+    var wash = has(['jeans', 'pant', 'lower', 'tshirt']), work = has(['ladies_suit', 'kurti', 'gown', 'crop_top', 'night_suit']), kids = has(['baba_suit']);
+    var inv = ['Goods once sold will not be taken back.', 'Please check pieces, sizes and quality at the time of delivery. No claim will be accepted after 7 days.'];
+    if (wash) inv.push('Slight variation in shade and shrinkage after washing is natural and is not a defect.');
+    if (work) inv.push('Slight variation in colour, print and embroidery is natural and is not a defect.');
+    if (kids) inv.push('Sizes are as per our size chart. Please check the size set before dispatch.');
+    inv.push('Payment is due within the agreed credit period.');
+    inv.push(city ? 'Subject to ' + city + ' jurisdiction.' : 'Subject to local jurisdiction.');
+    var ch = ['Material is sent for job work only, not for sale. It remains the property of ' + (shopName || 'the sender') + '.',
+      'Please count the pieces on receipt. Shortage or damage found later will be debited to the job worker.',
+      'Work must match the approved sample.'];
+    if (wash) ch.push('Washing: shade and shrinkage must be as per the approved sample.');
+    if (work) ch.push('Embroidery, handwork and stone work: design, thread and placement must be as per the approved sample.');
+    ch.push('Return the goods with this challan / parchi number.');
+    return { invoice_terms: inv.join('\n'), challan_terms: ch.join('\n'), statement_note: 'Please check this statement and report any difference within 7 days.' };
+  }
+  /** Sirf khaali field bharta hai (ya purani ek line wali default). Jo maalik ne likha use nahi chhedta. */
+  function fillDocDefaults(codes) {
+    var d = docDefaults(codes, Db.setting('shop_name', ''), Db.setting('shop_city', '')), n = 0;
+    Object.keys(d).forEach(function (k) { var cur = String(Db.setting(k, '')).trim(); if (cur === '' || cur === OLD_INVOICE_TERMS) { Db.setSetting(k, d[k]); n++; } });
+    return n;
+  }
   function apply(ctx, codes) {
     codes = (codes || []).filter(function (c) { return TYPES[c]; });
     if (!codes.length) throw apiError_('Garment type chuniye');
@@ -826,12 +926,87 @@ var Templates = (function () {
     function turnOn(m) { var r = prof[m]; if (r && !bool_(r.locked) && !bool_(r.enabled)) Profile.setRaw(m, true); }
     if (anySize) turnOn('size_wise'); if (anyComp) turnOn('components'); if (anySample) turnOn('sampling');
     if (codes.indexOf('jeans') >= 0 && codes.length === 1 && Db.setting('term_adda', 'Adda') === 'Adda' && Db.setting('setup_done') !== 'true') Db.setSetting('term_adda', 'Lot');
+    if (!Tenant.current().master || Db.setting('shop_code', '')) fillDocDefaults(all.map(function (g) { return g.code; }));
     Db.setSetting('setup_done', 'true');
     if (ctx && ctx.user) Audit.log(ctx, 'TEMPLATE', 'GarmentTypes', codes.join(','), { applied: codes });
     return { applied: codes, garment_types: all.map(strip_), processes: Db.all('Processes').map(strip_) };
   }
   function type(code) { return TYPES[code] || null; }
-  return { list: list, apply: apply, type: type, PROCESS_LIB: PROCESS_LIB };
+  return { list: list, apply: apply, type: type, docDefaults: docDefaults, fillDocDefaults: fillDocDefaults, PROCESS_LIB: PROCESS_LIB };
+})();
+
+
+// ===== Words.gs =====
+/**
+ * Words — "Apne shabd": har dukaan apne dhandhe ke shabd khud rakh sakti hai (Adda ko Lot, Karigar ko Thekedaar, Parchi ko Slip ...).
+ * Ek tay list hai (LIST). Dukaan jo naam likhti hai wo poore software mein dikhta hai: menu, button, title, report, sandesh — teeno bhasha mein.
+ * Jo shabd nahi badla wo jaisa hai waisa rehta hai. Naam / code / number (jo data hai) kabhi nahi badalte.
+ * Storage: term_adda, term_karigar (purani setting, code prefix isi se banta hai) + words_json (baaki sab).
+ * Suvidha "custom_words" band / lock ho to dukaan shabd nahi badal sakti (jo badle hain wo rehte hain).
+ */
+var Words = (function () {
+  // key, base (jo list mein dikhta hai), setting (agar alag setting mein rakha hai), f = har bhasha mein is shabd ke roop
+  var LIST = [
+    { key: 'adda', base: 'Adda', setting: 'term_adda', f: { hinglish: ['adda', 'adde'], hi: ['अड्डा', 'अड्डे'], en: ['adda', 'addas'] } },
+    { key: 'karigar', base: 'Karigar', setting: 'term_karigar', f: { hinglish: ['karigar'], hi: ['कारीगर'], en: ['karigar', 'karigars'] } },
+    { key: 'parchi', base: 'Parchi', f: { hinglish: ['parchi', 'parchiyan'], hi: ['पर्ची', 'पर्चियाँ'], en: ['parchi', 'slip'] } },
+    { key: 'challan', base: 'Challan', f: { hinglish: ['challan'], hi: ['चालान'], en: ['challan'] } },
+    { key: 'bundle', base: 'Bundle', f: { hinglish: ['bundle'], hi: ['बंडल'], en: ['bundle', 'bundles'] } },
+    { key: 'design', base: 'Design', f: { hinglish: ['design'], hi: ['डिज़ाइन'], en: ['design', 'designs'] } },
+    { key: 'fabric', base: 'Fabric', f: { hinglish: ['fabric'], hi: ['फ़ैब्रिक'], en: ['fabric'] } },
+    { key: 'maal', base: 'Maal', f: { hinglish: ['maal'], hi: ['माल'], en: ['goods'] } },
+    { key: 'kami', base: 'Kami', f: { hinglish: ['kami'], hi: ['कमी'], en: ['shortage', 'shortages'] } },
+    { key: 'sample', base: 'Sample', f: { hinglish: ['sample'], hi: ['सैंपल'], en: ['sample', 'samples'] } },
+    { key: 'process', base: 'Process', f: { hinglish: ['process'], hi: ['प्रोसेस'], en: ['process', 'processes'] } },
+    { key: 'supplier', base: 'Supplier', f: { hinglish: ['supplier'], hi: ['सप्लायर'], en: ['supplier', 'suppliers'] } },
+    { key: 'customer', base: 'Customer', f: { hinglish: ['customer'], hi: ['ग्राहक'], en: ['customer', 'customers'] } },
+    { key: 'munim', base: 'Munim', f: { hinglish: ['munim'], hi: ['मुनीम'], en: ['munim'] } },
+    { key: 'kharid', base: 'Kharid', f: { hinglish: ['kharid'], hi: ['ख़रीद'], en: ['purchase', 'purchases'] } },
+    { key: 'bikri', base: 'Bikri', f: { hinglish: ['bikri'], hi: ['बिक्री'], en: ['sale', 'sales'] } },
+    { key: 'bill', base: 'Bill', f: { hinglish: ['bill'], hi: ['बिल'], en: ['bill', 'bills'] } },
+    { key: 'kharcha', base: 'Kharcha', f: { hinglish: ['kharcha'], hi: ['ख़र्चा'], en: ['expense', 'expenses'] } },
+    { key: 'rate', base: 'Rate', f: { hinglish: ['rate'], hi: ['रेट'], en: ['rate', 'rates'] } },
+    { key: 'dukaan', base: 'Dukaan', f: { hinglish: ['dukaan'], hi: ['दुकान'], en: ['shop'] } }
+  ];
+  function def() { return LIST; }
+  function clean_(v) { return String(v === undefined || v === null ? '' : v).replace(/[<>"'\x60\\{}\[\]\t\r\n]/g, '').replace(/\s+/g, ' ').trim().slice(0, 24); }
+  /** { key: custom } — sirf wahi jo sach mein badle hain. */
+  function custom() {
+    var c = {}, j = parseJson_(Db.setting('words_json', ''), {}) || {};
+    LIST.forEach(function (w) { var v = w.setting ? Db.setting(w.setting, w.base) : j[w.key]; v = clean_(v); if (v && v.toLowerCase() !== w.base.toLowerCase()) c[w.key] = v; });
+    return c;
+  }
+  var memo_ = null;
+  function engine_() {
+    var c = custom(), sig = JSON.stringify(c); if (memo_ && memo_.sig === sig) return memo_;
+    var map = {}, forms = [];
+    LIST.forEach(function (w) { if (!c[w.key]) return; ['hinglish', 'hi', 'en'].forEach(function (l) { (w.f[l] || []).forEach(function (x) { var k = x.toLowerCase(); if (!map[k]) { map[k] = c[w.key]; forms.push(x); } }); }); });
+    forms.sort(function (a, b) { return b.length - a.length; });
+    var rx = null;
+    if (forms.length) { try { rx = new RegExp('(?<![\\p{L}\\p{M}\\p{N}])(' + forms.map(function (x) { return x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }).join('|') + ')(?![\\p{L}\\p{M}\\p{N}]|-\\d)', 'giu'); } catch (e) { rx = null; } }
+    memo_ = { sig: sig, map: map, rx: rx }; return memo_;
+  }
+  function shape_(m, c) { if (m.length > 1 && m === m.toUpperCase() && m !== m.toLowerCase()) return c.toUpperCase(); if (/^[a-z]/.test(m) && /^[A-Z][a-z]+$/.test(c)) return c.toLowerCase(); return c; }
+  /** Server se jaane wala vaakya (error, sandesh) — dukaan ke shabdon mein. */
+  function apply(s) {
+    if (!s || typeof s !== 'string') return s;
+    try { var e = engine_(); if (!e.rx) return s; e.rx.lastIndex = 0; return s.replace(e.rx, function (m) { var c = e.map[m.toLowerCase()]; return c ? shape_(m, c) : m; }); } catch (err) { return s; }
+  }
+  /** { words: { key: 'naya naam' } } — khaali / wahi purana naam = wapas pehle jaisa. */
+  function save(ctx, p) {
+    Profile.require('custom_words');
+    var inw = (p && p.words) || {}, j = parseJson_(Db.setting('words_json', ''), {}) || {}, before = custom();
+    LIST.forEach(function (w) {
+      if (!(w.key in inw)) return;
+      var v = clean_(inw[w.key]); if (v.toLowerCase() === w.base.toLowerCase()) v = '';
+      if (w.setting) Db.setSetting(w.setting, v || w.base); else if (v) j[w.key] = v; else delete j[w.key];
+    });
+    Db.setSetting('words_json', JSON.stringify(j)); memo_ = null;
+    Audit.log(ctx, 'ALTER', 'Settings', 'words', { from: before, to: custom() });
+    return Auth.publicSettings();
+  }
+  function reset() { memo_ = null; }
+  return { def: def, custom: custom, apply: apply, save: save, reset: reset };
 })();
 
 
@@ -912,24 +1087,26 @@ var Masters = (function () {
     if (!Db.findOne('Processes', 'code', p.process)) throw apiError_('Process chuniye');
     if (!(num_(p.rate) >= 0)) throw apiError_('Rate galat hai');
     // one active row per (party, process, design, garment_type): old row is closed, never edited — rate history stays
-    var same = Db.all('RateCards').filter(function (r) { return act_(r) && String(r.party_id) === str_(p.party_id) && r.process === p.process && String(r.design_id) === str_(p.design_id) && String(r.garment_type) === str_(p.garment_type); });
+    var same = Db.all('RateCards').filter(function (r) { return act_(r) && String(r.party_id) === str_(p.party_id) && r.process === p.process && String(r.design_id) === str_(p.design_id) && String(r.garment_type) === str_(p.garment_type) && str_(r.adda_id) === str_(p.adda_id); });
+    var ad = p.adda_id ? Db.byId('Adda', p.adda_id) : null; if (p.adda_id && !ad) throw apiError_('Adda nahi mila');
     same.forEach(function (r) { Db.update('RateCards', r.id, { active: false }); });
-    var rec = { id: Db.newId('RC'), party_id: str_(p.party_id), process: p.process, design_id: str_(p.design_id), garment_type: str_(p.garment_type), basis: p.basis || 'pc', rate: num_(p.rate), valid_from: p.valid_from || today_(), active: true, created_at: nowIso_(), created_by: ctx.user ? ctx.user.id : '' };
+    var rec = { id: Db.newId('RC'), party_id: str_(p.party_id), process: p.process, design_id: str_(p.design_id), garment_type: str_(p.garment_type), basis: p.basis || 'pc', rate: num_(p.rate), valid_from: p.valid_from || today_(), active: true, created_at: nowIso_(), created_by: ctx.user ? ctx.user.id : '', adda_id: ad ? ad.id : '', adda_code: ad ? ad.code : '' };
     Db.insert('RateCards', rec);
     Audit.log(ctx, 'INSERT', 'RateCards', rec.id, { party: rec.party_id, process: rec.process, rate: rec.rate, was: same.length ? same[0].rate : '' });
     return strip_(rec);
   }
-  /** Rate lookup: karigar+process+design → karigar+process+garment type → karigar+process → process+design → process+type → process default. */
-  function rateFor(partyId, process, designId, garmentType) {
+  /** Rate lookup: sabse pehle isi ADDE ka rate (karigar ke saath, phir bina karigar) → karigar+process+design → karigar+process+garment type → karigar+process → process+design → process+type → process default. */
+  function rateFor(partyId, process, designId, garmentType, addaId) {
     var rows = Db.all('RateCards').filter(function (r) { return act_(r) && r.process === process; }), best = null, bestScore = -1;
     rows.forEach(function (r) {
       if (r.party_id && String(r.party_id) !== String(partyId)) return;
       if (r.design_id && String(r.design_id) !== String(designId)) return;
       if (r.garment_type && String(r.garment_type) !== String(garmentType)) return;
-      var s = (r.party_id ? 4 : 0) + (r.design_id ? 2 : 0) + (r.garment_type ? 1 : 0);
+      if (str_(r.adda_id) && str_(r.adda_id) !== str_(addaId)) return;
+      var s = (str_(r.adda_id) ? 8 : 0) + (r.party_id ? 4 : 0) + (r.design_id ? 2 : 0) + (r.garment_type ? 1 : 0);
       if (s > bestScore) { bestScore = s; best = r; }
     });
-    if (best) return { rate: num_(best.rate), basis: best.basis || 'pc', source: 'ratecard' };
+    if (best) return { rate: num_(best.rate), basis: best.basis || 'pc', source: str_(best.adda_id) ? 'adda' : 'ratecard' };
     var pr = Db.findOne('Processes', 'code', process);
     return { rate: pr ? num_(pr.default_rate) : 0, basis: pr ? (pr.rate_basis || 'pc') : 'pc', source: 'default' };
   }
@@ -989,8 +1166,15 @@ var Accounts = (function () {
     Db.insert('Ledgers', rec); Audit.log(ctx, 'INSERT', 'Ledgers', rec.id, { name: name }); return rec;
   }
   function locked(dateStr) { var l = Db.findOne('PeriodLocks', 'period', String(dateStr).slice(0, 7)); return !!(l && bool_(l.locked)); }
-  function guard(ctx, dateStr) { if (locked(dateStr) && !(ctx && ctx.user && ctx.user.role === 'super_admin')) throw apiError_('Ye mahina (' + String(dateStr).slice(0, 7) + ') lock hai — entry nahi badal sakti. Accountant se baat karein.', 423); }
+  /** GST lock: return bharne ke baad us mahine ke TAX INVOICE (aur unke credit note) aur GST WALI KHARID na bante hain, na badalte / cancel hote hain.
+   *  Baaki sab (bina GST wala bill, bina GST ki kharid, paisa, kharcha, journal, karigar ka kaam) khula rehta hai. Super admin lock ke upar se bhi kar sakta hai. */
+  function guardTax(ctx, dateStr, purchase) {
+    if (!locked(dateStr) || (ctx && ctx.user && ctx.user.role === 'super_admin')) return;
+    if (purchase) throw apiError_('Is mahine (' + String(dateStr).slice(0, 7) + ') ka GST return bhara ja chuka hai — GST wali kharid na chadh sakti hai, na cancel ho sakti hai. Accountant se baat karein.', 423);
+    throw apiError_('Is mahine (' + String(dateStr).slice(0, 7) + ') ka GST return bhara ja chuka hai — tax invoice na ban sakta hai, na badal sakta hai. Accountant se baat karein.', 423);
+  }
   function setLock(ctx, p) {
+    if (!Auth.can(ctx.user, 'lock')) throw apiError_('GST lock sirf accountant (Super Admin) laga ya khol sakta hai', 403);
     if (!/^\d{4}-\d{2}$/.test(String(p.period))) throw apiError_('Period: YYYY-MM');
     Db.upsertBy('PeriodLocks', 'period', { period: p.period, locked: !!p.locked, by: ctx.user.username, at: nowIso_() });
     Audit.log(ctx, 'LOCK', 'PeriodLocks', p.period, { locked: !!p.locked });
@@ -999,7 +1183,6 @@ var Accounts = (function () {
   /** Post one balanced voucher. lines: [{ledger: <ledger obj|id|name>, dr, cr, party_id}] */
   function post(ctx, vtype, date, lines, narration, refType, refId) {
     date = String(date || today_()).slice(0, 10);
-    guard(ctx, date);
     if (date < Db.setting('arc_money_from', '')) throw apiError_('Ye saal band hokar archive ho chuka hai — is tareekh mein nayi entry nahi ho sakti');
     var dr = 0, cr = 0, rows = [], now = nowIso_();
     lines.forEach(function (ln) {
@@ -1018,7 +1201,6 @@ var Accounts = (function () {
   }
   function voidRef(ctx, refType, refId) {
     var rows = Db.all('Journal').filter(function (j) { return j.ref_type === refType && String(j.ref_id) === String(refId) && !bool_(j.void); });
-    rows.forEach(function (j) { guard(ctx, j.date); });
     rows.forEach(function (j) { Db.update('Journal', j.id, { void: true }); });
     return rows.length;
   }
@@ -1087,7 +1269,7 @@ var Accounts = (function () {
     Audit.log(ctx, 'VOID', 'Payments', rec.id, { reason: str_(p.reason) });
     return { ok: true };
   }
-  function listPayments(ctx, p) { return Db.all('Payments').filter(function (r) { return (!p.party_id || String(r.party_id) === String(p.party_id)) && (!p.from || r.date >= p.from) && (!p.to || r.date <= p.to); }).sort(function (a, b) { return a.created_at < b.created_at ? 1 : -1; }).slice(0, 300).map(strip_); }
+  function listPayments(ctx, p) { var gone = Docs.hidden('payment'); return Db.all('Payments').filter(function (r) { return !gone[r.id] && (!p.party_id || String(r.party_id) === String(p.party_id)) && (!p.from || r.date >= p.from) && (!p.to || r.date <= p.to); }).sort(function (a, b) { return a.created_at < b.created_at ? 1 : -1; }).slice(0, 300).map(strip_); }
   function expense(ctx, p) {
     var amount = round2_(p.amount); if (!(amount > 0)) throw apiError_('Amount likhein');
     var exp = Db.byId('Ledgers', p.ledger_id) || ensure(str_(p.ledger_name) || 'General Expenses', 'Indirect Expenses');
@@ -1112,7 +1294,7 @@ var Accounts = (function () {
     if (!rows.length) throw apiError_('Voucher nahi mila');
     if (rows[0].vtype === 'CarryForward') throw apiError_('Ye pichhle saal ka balance hai — ise cancel nahi kar sakte');
     if (['Expense', 'Manual'].indexOf(rows[0].ref_type) < 0) throw apiError_('Ye voucher apni entry (purchase / payment / sale) se hi cancel hoga');
-    rows.forEach(function (j) { guard(ctx, j.date); Db.update('Journal', j.id, { void: true }); });
+    rows.forEach(function (j) { Db.update('Journal', j.id, { void: true }); });
     Audit.log(ctx, 'VOID', 'Journal', p.vno, { reason: str_(p.reason) });
     return { ok: true };
   }
@@ -1154,7 +1336,7 @@ var Accounts = (function () {
   }
   function partyBills(partyId) { return Db.all('Bills').filter(function (b) { return String(b.party_id) === String(partyId) && b.status === 'open'; }).map(strip_); }
   function ledgers(ctx) { var bal = balances(); return Db.all('Ledgers').filter(function (l) { return String(l.active) !== 'false'; }).map(function (l) { var o = strip_(l); o.balance = bal[l.id] || 0; return o; }); }
-  return { GROUPS: GROUPS, seedLedgers: seedLedgers, byName: byName, ensure: ensure, uniqueName: uniqueName, partyLedger: partyLedger, saveLedger: saveLedger, locked: locked, guard: guard, setLock: setLock, post: post, voidRef: voidRef, balances: balances, partyBalance: partyBalance, partyBalances: partyBalances, setPartyOpening: setPartyOpening, addBill: addBill, voidBills: voidBills, cashBankLedgers: cashBankLedgers, payment: payment, cancelPayment: cancelPayment, listPayments: listPayments, expense: expense, journal: journal, voidVoucher: voidVoucher, book: book, trialBalance: trialBalance, pnl: pnl, balanceSheet: balanceSheet, outstanding: outstanding, partyBills: partyBills, ledgers: ledgers };
+  return { GROUPS: GROUPS, seedLedgers: seedLedgers, byName: byName, ensure: ensure, uniqueName: uniqueName, partyLedger: partyLedger, saveLedger: saveLedger, locked: locked, guardTax: guardTax, setLock: setLock, post: post, voidRef: voidRef, balances: balances, partyBalance: partyBalance, partyBalances: partyBalances, setPartyOpening: setPartyOpening, addBill: addBill, voidBills: voidBills, cashBankLedgers: cashBankLedgers, payment: payment, cancelPayment: cancelPayment, listPayments: listPayments, expense: expense, journal: journal, voidVoucher: voidVoucher, book: book, trialBalance: trialBalance, pnl: pnl, balanceSheet: balanceSheet, outstanding: outstanding, partyBills: partyBills, ledgers: ledgers };
 })();
 
 
@@ -1197,7 +1379,8 @@ var Fabric = (function () {
     var sup = partyByNameOrId_(ctx, p.supplier || p.supplier_id, 'Supplier');
     var date = String(p.date || today_()).slice(0, 10), lines = (p.lines || []).filter(function (l) { return num_(l.qty) > 0; });
     if (!lines.length) throw apiError_('Kam se kam ek line bharein (item, qty, rate)');
-    Accounts.guard(ctx, date);
+    // GST lock: jis kharid par GST laga hai wo lock mahine mein nahi chadhti (ITC / 3B badal jaata)
+    if (Profile.on('gst') && lines.some(function (l) { var it = l.item_id ? Db.byId('Items', l.item_id) : null; return (l.gst_rate === undefined || l.gst_rate === '') ? (!it || num_(it.gst_rate) > 0) : num_(l.gst_rate) > 0; })) Accounts.guardTax(ctx, date, true);
     var gstOn = Profile.on('gst'), taxable = 0, cg = 0, sg = 0, ig = 0, fabricAmt = 0, otherAmt = 0, id = Db.newId('PU'), no = Db.nextNumber('PUR', 'PUR/', 4), outLines = [], lots = [];
     lines.forEach(function (l) {
       var item = l.item_id ? Db.byId('Items', l.item_id) : null;
@@ -1227,7 +1410,7 @@ var Fabric = (function () {
   }
   function cancelPurchase(ctx, p) {
     var rec = Db.byId('Purchases', p.id); if (!rec || rec.status === 'void') throw apiError_('Purchase nahi mila');
-    Accounts.guard(ctx, rec.date);
+    if (num_(rec.cgst) + num_(rec.sgst) + num_(rec.igst) > 0) Accounts.guardTax(ctx, rec.date, true);
     parseJson_(rec.lines_json, []).forEach(function (l) {
       if (!l.lot_id) return;
       var s = stockRow_(l.lot_id, SHOP, ''); if (!s || round3_(s.qty) < round3_(l.qty) - 0.0005) throw apiError_('Is bill ka fabric (' + l.lot_code + ') aage issue ho chuka hai — pehle wapas lo');
@@ -1238,7 +1421,7 @@ var Fabric = (function () {
     Audit.log(ctx, 'VOID', 'Purchases', rec.id, { reason: str_(p.reason) });
     return { ok: true };
   }
-  function listPurchases(ctx, p) { return Db.all('Purchases').filter(function (r) { return (!p.from || r.date >= p.from) && (!p.to || r.date <= p.to); }).sort(function (a, b) { return a.created_at < b.created_at ? 1 : -1; }).slice(0, 200).map(function (r) { var o = strip_(r); o.lines = parseJson_(r.lines_json, []); delete o.lines_json; return o; }); }
+  function listPurchases(ctx, p) { var gone = Docs.hidden('purchase'); return Db.all('Purchases').filter(function (r) { return !gone[r.id] && (!p.from || r.date >= p.from) && (!p.to || r.date <= p.to); }).sort(function (a, b) { return a.created_at < b.created_at ? 1 : -1; }).slice(0, 200).map(function (r) { var o = strip_(r); o.lines = parseJson_(r.lines_json, []); delete o.lines_json; return o; }); }
 
   /**
    * Fabric issue = a PR is born (design / pcs may be unknown). p: { lot_id, qty, to_holder (party id or SHOP), mode, design_id?, garment_type?, expected_pcs?,
@@ -1689,8 +1872,7 @@ var Move = (function () {
     var lock = LockService.getScriptLock(); lock.waitLock(15000);
     try {
       if (cid) {
-        Db.invalidate('Commands');
-        var prev = Db.findOne('Commands', 'command_id', cid);
+        var prev = Db.lookup('Commands', 'command_id', cid);
         if (prev) { if (prev.hash !== hash) throw apiError_('Ye entry pehle alag data ke saath aa chuki hai — dobara banayein', 409); var o = parseJson_(prev.outcome_json, {}); o.already = true; return o; }
       }
       var out = fn(ctx, d);
@@ -1714,6 +1896,8 @@ var Move = (function () {
     if (adda.status === 'closed') throw apiError_('Ye adda band ho chuka hai');
     if (qty < num_(b.qty)) b = Production.splitOff(b, qty);
     var from = b.holder_id, now = nowIso_(), next = nextProcess_(adda, b, to, d.process);
+    // "Is adde ka rate": bhejte waqt hi is adde + is karigar + is kaam ka rate tay kar sakte hain (sirf jiske paas rate ki ijaazat hai)
+    if (d.rate !== undefined && d.rate !== '' && num_(d.rate) > 0 && to !== SHOP && next !== 'shop' && ctx.user && Auth.can(ctx.user, 'rates')) Masters.saveRate(ctx, { party_id: to, process: next, adda_id: adda.id, rate: num_(d.rate) });
     var h = { id: Db.newId('H'), code: Db.nextNumber('HO', 'H-', 5), date: String(d.date || today_()).slice(0, 10), bundle_id: b.id, bundle_code: b.code, adda_id: adda.id, from_holder: from, from_name: Holder.name(from), to_holder: to, to_name: Holder.name(to), done_process: from === SHOP ? '' : b.process, prev_process: b.process, process: next, qty_sent: qty, qty_received: '', qty_reject: 0, qty_rework: 0, status: 'transit', sent_by: actorName_(ctx), sent_via: via_(ctx, d), sent_at: now, recv_by: '', recv_via: '', recv_at: '', challan_no: '', unverified: false, notes: str_(d.notes) };
     if (from === SHOP && to !== SHOP && Profile.on('gst') && Db.setting('gst_registered') === 'true' && adda.issue_mode !== 'debit') h.challan_no = Db.nextNumber('CH_' + fyOf_(h.date), 'JW/' + fyOf_(h.date).slice(2) + '/', 4);
     Db.insert('Handovers', h);
@@ -1970,7 +2154,7 @@ var Move = (function () {
  */
 var Money = (function () {
   function accrue(ctx, o) {
-    var r = Masters.rateFor(o.party_id, o.process, o.adda.design_id, o.adda.garment_type), amount = round2_(o.qty * r.rate);
+    var r = Masters.rateFor(o.party_id, o.process, o.adda.design_id, o.adda.garment_type, o.adda.id), amount = round2_(o.qty * r.rate);
     var jw = { id: Db.newId('JW'), date: String(o.date || today_()).slice(0, 10), party_id: o.party_id, adda_id: o.adda.id, bundle_id: o.bundle_id || '', handover_id: o.handover_id || '', process: o.process, qty: o.qty, rate: r.rate, basis: r.basis, amount: amount, status: 'accrued', notes: r.rate ? '' : 'RATE MISSING', created_at: nowIso_() };
     Db.insert('JobWork', jw);
     postJw_(ctx, jw, o.adda);
@@ -2068,18 +2252,19 @@ var Money = (function () {
  * Subscriptions: table PushSubs in each shop's database (one row per phone).
  */
 var Push = (function () {
+  var _B0 = BigInt(0), _B1 = BigInt(1), _B2 = BigInt(2), _B3 = BigInt(3), _B4 = BigInt(4), _B8 = BigInt(8);   // Apps Script editor BigInt literals parse nahi karta, isliye BigInt() use
   var P = BigInt('0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff');
   var N = BigInt('0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551');
-  var A = P - 3n;
+  var A = P - _B3;
   var GX = BigInt('0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296');
   var GY = BigInt('0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5');
-  function mod(a, m) { var r = a % m; return r < 0n ? r + m : r; }
-  function inv(a, m) { var lm = 1n, hm = 0n, low = mod(a, m), high = m; while (low > 1n) { var q = high / low, nm = hm - lm * q, nw = high - low * q; hm = lm; high = low; lm = nm; low = nw; } return mod(lm, m); }
+  function mod(a, m) { var r = a % m; return r < _B0 ? r + m : r; }
+  function inv(a, m) { var lm = _B1, hm = _B0, low = mod(a, m), high = m; while (low > _B1) { var q = high / low, nm = hm - lm * q, nw = high - low * q; hm = lm; high = low; lm = nm; low = nw; } return mod(lm, m); }
   // Jacobian coordinates → one inversion per multiplication instead of one per step
   function dbl(p) {
-    if (!p) return null; var X = p[0], Y = p[1], Z = p[2]; if (Y === 0n) return null;
-    var YY = mod(Y * Y, P), S = mod(4n * X * YY, P), ZZ = mod(Z * Z, P), M = mod(3n * X * X + A * ZZ * ZZ, P);
-    var X3 = mod(M * M - 2n * S, P), Y3 = mod(M * (S - X3) - 8n * YY * YY, P), Z3 = mod(2n * Y * Z, P);
+    if (!p) return null; var X = p[0], Y = p[1], Z = p[2]; if (Y === _B0) return null;
+    var YY = mod(Y * Y, P), S = mod(_B4 * X * YY, P), ZZ = mod(Z * Z, P), M = mod(_B3 * X * X + A * ZZ * ZZ, P);
+    var X3 = mod(M * M - _B2 * S, P), Y3 = mod(M * (S - X3) - _B8 * YY * YY, P), Z3 = mod(_B2 * Y * Z, P);
     return [X3, Y3, Z3];
   }
   function add(p, q) {
@@ -2088,12 +2273,12 @@ var Push = (function () {
     var S1 = mod(p[1] * q[2] * Z2Z2, P), S2 = mod(q[1] * p[2] * Z1Z1, P);
     if (U1 === U2) return S1 === S2 ? dbl(p) : null;
     var H = mod(U2 - U1, P), R = mod(S2 - S1, P), HH = mod(H * H, P), HHH = mod(H * HH, P), V = mod(U1 * HH, P);
-    var X3 = mod(R * R - HHH - 2n * V, P), Y3 = mod(R * (V - X3) - S1 * HHH, P), Z3 = mod(H * p[2] * q[2], P);
+    var X3 = mod(R * R - HHH - _B2 * V, P), Y3 = mod(R * (V - X3) - S1 * HHH, P), Z3 = mod(H * p[2] * q[2], P);
     return [X3, Y3, Z3];
   }
   function mul(k) {
-    var r = null, a = [GX, GY, 1n];
-    while (k > 0n) { if (k & 1n) r = add(r, a); a = dbl(a); k >>= 1n; }
+    var r = null, a = [GX, GY, _B1];
+    while (k > _B0) { if (k & _B1) r = add(r, a); a = dbl(a); k >>= _B1; }
     var zi = inv(r[2], P), zi2 = mod(zi * zi, P);
     return [mod(r[0] * zi2, P), mod(r[1] * zi2 * zi, P)];
   }
@@ -2113,7 +2298,7 @@ var Push = (function () {
     var pr = props_(), priv = pr.getProperty('VAPID_PRIVATE'), pub = pr.getProperty('VAPID_PUBLIC');
     if (priv && pub) return { priv: priv, pub: pub };
     var seed = strBytes(Utilities.getUuid() + '|' + Utilities.getUuid() + '|' + Date.now() + '|' + Math.random());
-    var d = mod(toBig(sha(seed.concat(sha(strBytes(Utilities.getUuid()))))), N - 1n) + 1n, q = mul(d);
+    var d = mod(toBig(sha(seed.concat(sha(strBytes(Utilities.getUuid()))))), N - _B1) + _B1, q = mul(d);
     priv = d.toString(16); pub = b64u([4].concat(toBytes(q[0], 32), toBytes(q[1], 32)));
     pr.setProperty('VAPID_PRIVATE', priv); pr.setProperty('VAPID_PUBLIC', pub);
     return { priv: priv, pub: pub };
@@ -2122,9 +2307,9 @@ var Push = (function () {
   function sign(msgBytes, privHex) {
     var d = BigInt('0x' + privHex), h = sha(msgBytes), z = toBig(h), kb = toBytes(d, 32), ctr = 0;
     for (;;) {
-      var k = mod(toBig(hmac(kb, h.concat([ctr++]))), N); if (k === 0n) continue;
-      var r = mod(mul(k)[0], N); if (r === 0n) continue;
-      var s = mod(inv(k, N) * (z + r * d), N); if (s === 0n) continue;
+      var k = mod(toBig(hmac(kb, h.concat([ctr++]))), N); if (k === _B0) continue;
+      var r = mod(mul(k)[0], N); if (r === _B0) continue;
+      var s = mod(inv(k, N) * (z + r * d), N); if (s === _B0) continue;
       return toBytes(r, 32).concat(toBytes(s, 32));
     }
   }
@@ -2208,8 +2393,8 @@ var Notify = (function () {
     else t = String(d.text || kind);
     return { text: t, buttons: b };
   }
-  function add_(audience, title, body, link, kind) { Db.insert('Notifications', { id: Db.newId('N'), ts: nowIso_(), audience: audience, title: String(title).slice(0, 120), body: String(body || '').slice(0, 400), link: link || '', kind: kind || '', read_by: '' });
-    try { if (Push.any()) Db.insert('Outbox', { id: Db.newId('O'), ts: nowIso_(), channel: 'push', to: audience, payload: JSON.stringify({ urgent: kind === 'urgent' || kind === 'dispute' }), status: 'pending', attempts: 0 }); } catch (e) { console.error('push queue ' + e); }
+  function add_(audience, title, body, link, kind) { Db.insert('Notifications', { id: Db.newId('N'), ts: nowIso_(), audience: audience, title: Words.apply(String(title)).slice(0, 120), body: Words.apply(String(body || '')).slice(0, 400), link: link || '', kind: kind || '', read_by: '' });
+    try { if (Push.any()) out_({ id: Db.newId('O'), ts: nowIso_(), channel: 'push', to: audience, payload: JSON.stringify({ urgent: kind === 'urgent' || kind === 'dispute' }), status: 'pending', attempts: 0 }); } catch (e) { console.error('push queue ' + e); }
   }
   function party(partyId, kind, data) {
     try {
@@ -2217,7 +2402,7 @@ var Notify = (function () {
       var p = Db.byId('Parties', partyId); if (!p) return;
       var m = compose(kind, data || {}, langOf_(p));
       add_('party:' + p.id, m.text, '', '#/k', kind);
-      if (Profile.on('telegram') && p.telegram_chat_id) Db.insert('Outbox', { id: Db.newId('O'), ts: nowIso_(), channel: 'telegram', to: p.telegram_chat_id, payload: JSON.stringify({ text: m.text, buttons: m.buttons, shop: Tenant.current().code, urgent: kind === 'urgent' }), status: 'pending', attempts: 0, last_error: '', sent_at: '' });
+      if (Profile.on('telegram') && p.telegram_chat_id) out_({ id: Db.newId('O'), ts: nowIso_(), channel: 'telegram', to: p.telegram_chat_id, payload: JSON.stringify({ text: m.text, buttons: m.buttons, shop: Tenant.current().code, urgent: kind === 'urgent' }), status: 'pending', attempts: 0, last_error: '', sent_at: '' });
     } catch (e) { console.error('notify.party ' + e); }
   }
   function staff(perm, title, body, link, kind) { try { add_('perm:' + perm, title, body, link, kind); } catch (e) { console.error('notify.staff ' + e); } }
@@ -2243,7 +2428,12 @@ var Notify = (function () {
   }
   function quiet_() { var h = new Date().getHours(), f = num_(Db.setting('quiet_from', '21')), t = num_(Db.setting('quiet_to', '8')); return f > t ? (h >= f || h < t) : (h >= f && h < t); }
   /** Send pending Telegram messages. Called at the end of every write request and every 5 minutes. */
-  function flush() {
+  /** Is request mein koi sandesh qatar mein laga? Nahi laga to har entry par Outbox tab padhne ki zaroorat nahi (raat / 10-minute wala kaam force se padhta hai). */
+  var queued_ = false;
+  function out_(row) { queued_ = true; Db.insert('Outbox', row); }
+  function flush(force) {
+    if (!force && !queued_) return 0;
+    queued_ = false;
     var pend = Db.all('Outbox').filter(function (o) { return o.status === 'pending'; }); if (!pend.length) return 0;
     var q = quiet_(), sent = 0, tg = Telegram.ready(), rung = {};
     pend.slice(0, 30).forEach(function (o) {
@@ -2294,7 +2484,7 @@ var Telegram = (function () {
   }
   function kb_(buttons) { return { inline_keyboard: (buttons || []).map(function (row) { return row.map(function (b) { return { text: b.text, callback_data: String(b.data).slice(0, 64) }; }); }) }; }
   function send(chatId, text, buttons, menuLang) {
-    var p = { chat_id: chatId, text: text };
+    var p = { chat_id: chatId, text: Words.apply(text) };          // dukaan ke apne shabd (Adda → Lot ...)
     if (buttons && buttons.length) p.reply_markup = kb_(buttons);
     else if (menuLang) p.reply_markup = { keyboard: menu_(menuLang), resize_keyboard: true, is_persistent: true };
     return api_('sendMessage', p);
@@ -2547,10 +2737,13 @@ function tgSetWebhook() {
 var Sales = (function () {
   function gstOn_() { return Profile.on('gst') && Db.setting('gst_registered') === 'true'; }
   function gstRate_(ratePerPc) { return num_(ratePerPc) > num_(Db.setting('gst_sale_slab', '2500')) ? num_(Db.setting('gst_sale_high', '18')) : num_(Db.setting('gst_sale_low', '5')); }
+  /** Tax invoice, ya tax invoice ka credit note (dono GSTR-1 mein jaate hain). Bina GST wala bill isme nahi aata. */
+  function isTax_(r) { if (r.doc_type === 'invoice') return true; if (r.doc_type !== 'credit_note') return false; var src = r.ref_id ? Db.byId('Sales', r.ref_id) : null; return !!(src && src.doc_type === 'invoice'); }
   function view_(r) { var o = strip_(r); o.lines = parseJson_(r.lines_json, []); delete o.lines_json; return o; }
   function create(ctx, p) {
     Profile.require('sales');
-    var date = String(p.date || today_()).slice(0, 10); Accounts.guard(ctx, date);
+    var date = String(p.date || today_()).slice(0, 10);
+    if (gstOn_()) Accounts.guardTax(ctx, date);          // GST lock sirf tax invoice par
     var cust = Fabric.partyByNameOrId(ctx, p.customer || p.customer_id, 'Customer');
     if (p.customer && typeof p.customer === 'object' && !p.customer.id) { var patch = {}; ['mobile', 'gstin', 'state_code', 'address', 'city'].forEach(function (k) { if (p.customer[k] && !cust[k]) patch[k] = p.customer[k]; }); if (Object.keys(patch).length) cust = Db.update('Parties', cust.id, patch); }
     var lines = (p.lines || []).filter(function (l) { return num_(l.qty) > 0; }); if (!lines.length) throw apiError_('Kam se kam ek item daalein');
@@ -2565,7 +2758,7 @@ var Sales = (function () {
       out.push({ design_id: d.id, design_name: d.name, code: d.code, colour: str_(l.colour), size: str_(l.size), grade: grade, hsn: d.hsn, qty: qty, rate: rate, disc_pct: num_(l.disc_pct), amount: amt, gst_rate: gr, tax: tax, cost: cost });
     });
     var gross = taxable + cg + sg + ig, total = Math.round(gross), ro = round2_(total - gross);
-    var rec = { id: id, no: Db.nextNumber('INV_' + fyOf_(date), 'INV/' + fyOf_(date).slice(2) + '/', 4), date: date, doc_type: gst ? 'invoice' : 'bill', party_id: cust.id, cust_name: cust.name, cust_mobile: cust.mobile, cust_gstin: cust.gstin, cust_state: cust.state_code, cust_address: [cust.address, cust.city].filter(String).join(', '), taxable: round2_(taxable), cgst: round2_(cg), sgst: round2_(sg), igst: round2_(ig), round_off: ro, total: total, lines_json: out, transport: str_(p.transport), ref_id: '', status: 'ok', notes: str_(p.notes), created_at: nowIso_(), created_by: ctx.user.id };
+    var rec = { id: id, no: Series.nextSale(Series.saleKind(gst), date), date: date, doc_type: gst ? 'invoice' : 'bill', party_id: cust.id, cust_name: cust.name, cust_mobile: cust.mobile, cust_gstin: cust.gstin, cust_state: cust.state_code, cust_address: [cust.address, cust.city].filter(String).join(', '), taxable: round2_(taxable), cgst: round2_(cg), sgst: round2_(sg), igst: round2_(ig), round_off: ro, total: total, lines_json: out, transport: str_(p.transport), ref_id: '', status: 'ok', notes: str_(p.notes), created_at: nowIso_(), created_by: ctx.user.id };
     Db.insert('Sales', rec);
     var jl = [{ ledger: Accounts.partyLedger(cust.id), dr: total }, { ledger: 'Sales', cr: taxable }, { ledger: 'CGST Output', cr: cg }, { ledger: 'SGST Output', cr: sg }, { ledger: 'IGST Output', cr: ig }];
     if (ro > 0) jl.push({ ledger: 'Round Off', cr: ro }); else if (ro < 0) jl.push({ ledger: 'Round Off', dr: -ro });
@@ -2577,7 +2770,7 @@ var Sales = (function () {
   }
   function cancel(ctx, p) {
     var r = Db.byId('Sales', p.id); if (!r || r.status === 'void') throw apiError_('Bill nahi mila');
-    Accounts.guard(ctx, r.date);
+    if (isTax_(r)) Accounts.guardTax(ctx, r.date);
     if (Db.all('Sales').some(function (x) { return x.ref_id === r.id && x.status !== 'void'; })) throw apiError_('Is bill ka return ban chuka hai — pehle use cancel karein');
     var sign = r.doc_type === 'credit_note' ? -1 : 1;
     parseJson_(r.lines_json, []).forEach(function (l) { var d = Db.byId('Designs', l.design_id) || { id: l.design_id, name: l.design_name }; Production.fgAdj(ctx, d, l.colour, l.size, l.grade === 'A' ? sign * l.qty : 0, l.grade === 'B' ? sign * l.qty : 0, l.cost, 'sale_void', 'Sale', r.id, today_()); });
@@ -2589,7 +2782,8 @@ var Sales = (function () {
   /** Sale return → credit note; goods come back into finished stock. p: { sale_id, lines: [{idx, qty}] } */
   function returnBill(ctx, p) {
     var s = Db.byId('Sales', p.sale_id); if (!s || s.status === 'void' || s.doc_type === 'credit_note') throw apiError_('Bill nahi mila');
-    var date = String(p.date || today_()).slice(0, 10); Accounts.guard(ctx, date);
+    var date = String(p.date || today_()).slice(0, 10);
+    if (isTax_(s)) Accounts.guardTax(ctx, date);         // tax invoice ka credit note bhi GST return mein jaata hai
     var src = parseJson_(s.lines_json, []), id = Db.newId('S'), taxable = 0, cg = 0, sg = 0, ig = 0, out = [], same = Number(s.igst) === 0;
     var prior = {}; Db.all('Sales').filter(function (x) { return x.ref_id === s.id && x.status !== 'void'; }).forEach(function (x) { parseJson_(x.lines_json, []).forEach(function (l) { prior[l.src_idx] = (prior[l.src_idx] || 0) + num_(l.qty); }); });
     (p.lines || []).forEach(function (l) {
@@ -2602,7 +2796,7 @@ var Sales = (function () {
     });
     if (!out.length) throw apiError_('Kitna maal wapas aaya?');
     var gross = taxable + cg + sg + ig, total = Math.round(gross), ro = round2_(total - gross);
-    var rec = { id: id, no: Db.nextNumber('CN_' + fyOf_(date), 'CN/' + fyOf_(date).slice(2) + '/', 4), date: date, doc_type: 'credit_note', party_id: s.party_id, cust_name: s.cust_name, cust_mobile: s.cust_mobile, cust_gstin: s.cust_gstin, cust_state: s.cust_state, cust_address: s.cust_address, taxable: round2_(taxable), cgst: round2_(cg), sgst: round2_(sg), igst: round2_(ig), round_off: ro, total: total, lines_json: out, transport: '', ref_id: s.id, status: 'ok', notes: str_(p.notes) || ('Return against ' + s.no), created_at: nowIso_(), created_by: ctx.user.id };
+    var rec = { id: id, no: Series.nextSale('CN', date), date: date, doc_type: 'credit_note', party_id: s.party_id, cust_name: s.cust_name, cust_mobile: s.cust_mobile, cust_gstin: s.cust_gstin, cust_state: s.cust_state, cust_address: s.cust_address, taxable: round2_(taxable), cgst: round2_(cg), sgst: round2_(sg), igst: round2_(ig), round_off: ro, total: total, lines_json: out, transport: '', ref_id: s.id, status: 'ok', notes: str_(p.notes) || ('Return against ' + s.no), created_at: nowIso_(), created_by: ctx.user.id };
     Db.insert('Sales', rec);
     var jl = [{ ledger: 'Sales', dr: taxable }, { ledger: 'CGST Output', dr: cg }, { ledger: 'SGST Output', dr: sg }, { ledger: 'IGST Output', dr: ig }, { ledger: Accounts.partyLedger(s.party_id), cr: total }];
     if (ro > 0) jl.push({ ledger: 'Round Off', dr: ro }); else if (ro < 0) jl.push({ ledger: 'Round Off', cr: -ro });
@@ -2612,7 +2806,8 @@ var Sales = (function () {
   }
   function list(ctx, p) {
     var q = str_(p.q).toLowerCase();
-    return Db.all('Sales').filter(function (r) { return (!p.from || r.date >= p.from) && (!p.to || r.date <= p.to) && (!p.party_id || String(r.party_id) === String(p.party_id)) && (!q || (r.no + ' ' + r.cust_name).toLowerCase().indexOf(q) >= 0); })
+    var gone = Docs.hidden('sale');
+    return Db.all('Sales').filter(function (r) { return !gone[r.id] && (!p.from || r.date >= p.from) && (!p.to || r.date <= p.to) && (!p.party_id || String(r.party_id) === String(p.party_id)) && (!q || (r.no + ' ' + r.cust_name).toLowerCase().indexOf(q) >= 0); })
       .sort(function (a, b) { return a.created_at < b.created_at ? 1 : -1; }).slice(0, 300).map(function (r) { var o = strip_(r); delete o.lines_json; return o; });
   }
   function get(ctx, p) { var r = Db.byId('Sales', p.id); if (!r) throw apiError_('Bill nahi mila', 404); return view_(r); }
@@ -2914,18 +3109,20 @@ var Settings = (function () {
   var OWNER = ['shop_name', 'shop_short', 'shop_address', 'shop_city', 'shop_gstin', 'shop_state_code', 'shop_phone', 'shop_email', 'ui_language', 'term_adda', 'term_karigar',
     'default_issue_mode', 'debit_uplift_pct', 'debit_settle_basis', 'stale_days', 'quiet_from', 'quiet_to', 'shortage_rate_rule', 'shortage_fixed_rate', 'overhead_pct', 'pay_reject',
     'gst_registered', 'gst_sale_slab', 'gst_sale_low', 'gst_sale_high', 'gst_jobwork_rate', 'score_w_ontime', 'score_w_quality', 'score_w_shortage', 'score_w_fabric', 'score_w_cost', 'score_w_updates', 'score_w_urgent',
-    'theme_primary', 'theme_dark', 'theme_accent', 'theme_mode', 'logo', 'bank_name', 'bank_account', 'bank_ifsc', 'upi_id', 'invoice_terms', 'tally_company', 'session_hours', 'ai_enabled'];
+    'theme_primary', 'theme_dark', 'theme_accent', 'theme_mode', 'logo', 'bank_name', 'bank_account', 'bank_ifsc', 'upi_id', 'invoice_terms', 'challan_terms', 'statement_note', 'tally_company', 'session_hours', 'ai_enabled'];
   var SUPER = ['app_base_url', 'license_status', 'license_valid_till', 'license_plan', 'hot_months', 'archive_enabled', 'tg_bot_username', 'ai_model', 'karigar_session_days'];
   function save(ctx, p) {
     var changed = {}, isSuper = ctx.user.role === 'super_admin';
     Object.keys(p || {}).forEach(function (k) {
       if (OWNER.indexOf(k) < 0 && !(isSuper && SUPER.indexOf(k) >= 0)) return;
+      if ((k === 'term_adda' || k === 'term_karigar') && !isSuper && !Profile.on('custom_words')) return;       // "Apne shabd" lock ho to dukaan naam nahi badal sakti
       var v = String(p[k] === undefined || p[k] === null ? '' : p[k]); if (k === 'logo') v = v.slice(0, 48000);
       if (k === 'shop_gstin' && v && !/^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(v.toUpperCase())) throw apiError_('GSTIN ka format galat hai');
       var old = Db.setting(k);
       if (old !== v) { Db.setSetting(k, v); changed[k] = k === 'logo' ? 'changed' : { from: old, to: v }; }
     });
     if (Object.keys(changed).length) Audit.log(ctx, 'ALTER', 'Settings', 'settings', changed);
+    Words.reset();
     return Auth.publicSettings();
   }
   /** First-run wizard (owner): shop details + garment types → processes, sizes, rates, modules all filled in. */
@@ -2971,6 +3168,7 @@ var Admin = (function () {
     Db.withSpreadsheet(ss, function () {
       seedDefaults_({ name: name, code: code, city: p.city, state_code: p.state_code, mobile: p.mobile });
       Db.setSetting('app_base_url', base); Db.setSetting('license_plan', p.plan || 'professional');
+      if (str_(p.owner_email)) Db.setSetting('shop_email', str_(p.owner_email));                 // raat ki report isi par jaati hai
       Templates.apply(ctx, types);
       var salt = Utilities.getUuid();
       Db.insert('Users', { id: Db.newId('U'), username: ou, name: str_(p.owner) || name + ' Owner', pass_hash: Auth.hash(op, salt), salt: salt, role: 'owner', permissions: '', email: str_(p.owner_email), mobile: str_(p.mobile), party_id: '', lang: '', active: true, created_at: nowIso_(), last_login: '' });
@@ -2988,7 +3186,7 @@ var Admin = (function () {
   function clientProfile(ctx, p) { requireMaster_(); superOnly_(ctx); var c = clientSs_(p.code); return Db.withSpreadsheet(c.ss, function () { return { profile: Profile.map(), garment_types: Db.setting('garment_types', ''), settings: { shop_name: Db.setting('shop_name', ''), default_issue_mode: Db.setting('default_issue_mode', ''), ui_language: Db.setting('ui_language', '') } }; }); }
   function clientSetProfile(ctx, p) {
     requireMaster_(); superOnly_(ctx); var c = clientSs_(p.code);
-    var out = Db.withSpreadsheet(c.ss, function () { var r = Profile.set(ctx, { modules: p.modules || [] }); if (p.garment_types && p.garment_types.length) Templates.apply(ctx, p.garment_types); Db.clearCache(); return r; });
+    var out = Db.withSpreadsheet(c.ss, function () { var r = Profile.set(ctx, { modules: p.modules || [] }); if (p.garment_types && p.garment_types.length) Templates.apply(ctx, p.garment_types); Templates.fillDocDefaults(String(Db.setting('garment_types', '')).split(',').filter(String)); Db.clearCache(); return r; });
     Audit.log(ctx, 'PROFILE', 'Clients', c.client.id, { modules: p.modules });
     return out;
   }
@@ -3001,6 +3199,14 @@ var Admin = (function () {
   /** Hot / cold database — see Archive.gs. */
   function archive(force) { return Archive.run({ force: !!force }); }
   /** Daily copy of the shop DB into Drive ▸ "GarmentFlow Backups"; keeps the last 14. */
+  /** Raat ko: plan khatam hone se 7, 3, 1 din pehle aur usi din maalik ko sandesh. */
+  function licenceRemind() {
+    var t = Tenant.current(); if (!t || t.master || !t.valid_till) return null;
+    var v = String(t.valid_till).slice(0, 10), d = Math.round((Date.parse(v + 'T00:00:00') - Date.parse(today_() + 'T00:00:00')) / 864e5);
+    if ([7, 3, 1, 0].indexOf(d) < 0) return null;
+    Notify.staff('settings', d === 0 ? 'Software ka plan aaj khatam ho raha hai' : 'Software ka plan ' + d + ' din mein khatam hoga', 'Valid till ' + v + '. Kaam rukne se pehle apne software wale se baat karke plan badhwa lein.', '#/more', 'licence');
+    return d;
+  }
   function backup() {
     try {
       var folder = folder_('GarmentFlow Backups'); if (!folder) return { skipped: true };
@@ -3051,7 +3257,536 @@ var Admin = (function () {
     if (!dry) { Audit.log(ctx, 'IMPORT', kind, '', { rows: rows.length, ok: ok, errors: errors.length }); Db.clearCache(); }
     return { kind: kind, rows: rows.length, ok: ok, errors: errors, created: made.slice(0, 60), dry_run: dry };
   }
-  return { clients: clients, clientSave: clientSave, provision: provision, clientProfile: clientProfile, clientSetProfile: clientSetProfile, health: health, archive: archive, backup: backup, importTemplate: importTemplate, importRun: importRun };
+  return { clients: clients, clientSave: clientSave, provision: provision, clientProfile: clientProfile, clientSetProfile: clientSetProfile, health: health, archive: archive, backup: backup, importTemplate: importTemplate, importRun: importRun, licenceRemind: licenceRemind };
+})();
+
+
+// ===== Biz.gs =====
+/**
+ * Biz — Console ke teen kaam (sirf master link par, sirf Super Admin):
+ *   1) Vasooli: kis client par kitna charge laga, kitna aaya, kitna baaki. (table ClientBilling, master sheet mein)
+ *   2) Istemal: client ne aakhri baar kab login kiya, pichhle 7 / 30 din mein kitna kaam hua. (Clients.last_seen, Clients.usage_json)
+ *   3) Data nikaalna: client jaaye ya maange to uske poore data ki saaf copy (password / session hata kar) Drive mein + Excel ka link.
+ */
+var Biz = (function () {
+  function guard_(ctx) {
+    if (!Tenant.current().master) throw apiError_('Console sirf master link par (bina ?shop=) khulta hai', 403);
+    if (ctx.user.role !== 'super_admin') throw apiError_('Sirf Super Admin', 403);
+  }
+  function iso_(n) { var d = new Date(Date.now() + n * 864e5); return Utilities.formatDate(d, Session.getScriptTimeZone(), 'yyyy-MM-dd'); }
+  var PRIVATE_TABLES = ['Sessions', 'PushSubs', 'Outbox', 'Notifications', 'Throttle'], SECRET_SETTINGS = ['qr_secret'];
+  function day_(s) { return String(s || '').slice(0, 10); }
+  function on_(v) { return v === true || String(v) === 'true'; }
+  function r2_(n) { return Math.round(Number(n || 0) * 100) / 100; }
+  function plain_(r) { var o = {}; Object.keys(r).forEach(function (k) { if (k !== '_row') o[k] = r[k]; }); return o; }
+  function client_(code) { var c = Db.findOne('Clients', 'code', Tenant.clean(code)); if (!c) throw apiError_('Client nahi mila', 404); return c; }
+  function sums_() {
+    var m = {};
+    Db.all('ClientBilling').forEach(function (r) {
+      if (on_(r.void)) return;
+      var x = m[r.client_code] = m[r.client_code] || { charged: 0, paid: 0, due: 0, last_payment: '' };
+      if (r.kind === 'payment') { x.paid += Number(r.amount) || 0; if (day_(r.date) > x.last_payment) x.last_payment = day_(r.date); } else x.charged += Number(r.amount) || 0;
+    });
+    Object.keys(m).forEach(function (k) { m[k].charged = r2_(m[k].charged); m[k].paid = r2_(m[k].paid); m[k].due = r2_(m[k].charged - m[k].paid); });
+    return m;
+  }
+  /** { code? } → entries (newest first) + per-client totals + total due. */
+  function list(ctx, p) {
+    guard_(ctx);
+    var code = p && p.code ? Tenant.clean(p.code) : '', by = sums_(), total = 0;
+    Object.keys(by).forEach(function (k) { if (by[k].due > 0) total += by[k].due; });
+    var rows = Db.all('ClientBilling').filter(function (r) { return !on_(r.void) && (!code || r.client_code === code); }).map(plain_).sort(function (a, b) { return String(a.date) + String(a.created_at) < String(b.date) + String(b.created_at) ? 1 : -1; });
+    return { rows: rows.slice(0, 300), by_client: by, total_due: r2_(total) };
+  }
+  /** { code, kind: 'charge' | 'payment', amount, date, mode, notes, valid_till } — valid_till diya ho to client ka plan wahan tak badh jaata hai. */
+  function add(ctx, p) {
+    guard_(ctx);
+    var c = client_(p.code), kind = p.kind === 'payment' ? 'payment' : 'charge', amt = r2_(p.amount);
+    if (!(amt > 0)) throw apiError_('Rakam likhein');
+    var vt = day_(p.valid_till);
+    if (vt && !/^\d{4}-\d{2}-\d{2}$/.test(vt)) throw apiError_('Tareekh galat hai');
+    var rec = { id: Db.newId('CB'), client_code: c.code, date: day_(p.date) || today_(), kind: kind, amount: amt, mode: String(p.mode || '').slice(0, 30), notes: String(p.notes || '').slice(0, 200), valid_till: vt, void: false, created_at: nowIso_(), created_by: ctx.user.username };
+    Db.insert('ClientBilling', rec);
+    if (vt) { Db.update('Clients', c.id, { valid_till: vt }); Tenant.invalidate(c.code); }
+    Audit.log(ctx, 'INSERT', 'ClientBilling', rec.id, { client: c.code, kind: kind, amount: amt, valid_till: vt });
+    return list(ctx, { code: c.code });
+  }
+  /** Galat entry hatao (rakam hisaab se nikal jaati hai; plan ki tareekh nahi badalti). */
+  function remove(ctx, p) {
+    guard_(ctx);
+    var r = Db.byId('ClientBilling', p.id); if (!r || on_(r.void)) throw apiError_('Entry nahi mili', 404);
+    Db.update('ClientBilling', r.id, { void: true });
+    Audit.log(ctx, 'DELETE', 'ClientBilling', r.id, { client: r.client_code, kind: r.kind, amount: r.amount });
+    return list(ctx, { code: r.client_code });
+  }
+  /** Client ke login par: master ki list mein "aakhri baar dekha" aaj ki tareekh (din mein ek hi baar likhta hai). Support (Super Admin) ka login nahi ginta. */
+  function touch(user) {
+    var t = Tenant.current(); if (!t || t.master || !t.code || (user && user.role === 'super_admin')) return;
+    var code = t.code, today = today_();
+    Db.withSpreadsheet(Tenant.master(), function () { var c = Db.findOne('Clients', 'code', code); if (c && day_(c.last_seen) !== today) Db.update('Clients', c.id, { last_seen: today }); });
+  }
+  /** Raat ko, client ki sheet mein: kaam ka chhota saar master ki list mein likhta hai. */
+  function usageNight() {
+    var t = Tenant.current(); if (!t || t.master || !t.code) return null;
+    var code = t.code, d7 = iso_(-7), d30 = iso_(-30), ho = Db.all('Handovers'), last = '';
+    ho.forEach(function (h) { if (day_(h.date) > last) last = day_(h.date); });
+    var u = { at: today_(), last_entry: last, entries_7d: ho.filter(function (h) { return day_(h.date) >= d7; }).length, entries_30d: ho.filter(function (h) { return day_(h.date) >= d30; }).length,
+      open_addas: Db.all('Adda').filter(function (a) { return a.status !== 'closed' && a.status !== 'void'; }).length, users: Db.all('Users').filter(function (x) { return x.role !== 'super_admin' && x.role !== 'karigar' && String(x.active) !== 'false'; }).length };
+    Db.withSpreadsheet(Tenant.master(), function () { var c = Db.findOne('Clients', 'code', code); if (c) Db.update('Clients', c.id, { usage_json: JSON.stringify(u) }); });
+    return u;
+  }
+  /** { code } → client ke poore data ki saaf copy (password, session, notification ki chaabi hata kar) Drive ke "Client Data Exports" folder mein. */
+  function exportData(ctx, p) {
+    guard_(ctx);
+    var c = client_(p.code); if (!c.sheet_id) throw apiError_('Is client ki Sheet nahi mili');
+    var it = DriveApp.getFoldersByName('Client Data Exports'), folder = it.hasNext() ? it.next() : DriveApp.createFolder('Client Data Exports');
+    var copy = DriveApp.getFileById(c.sheet_id).makeCopy(c.name + ' (' + c.code + ') data ' + today_(), folder), id = copy.getId(), cleaned = [];
+    try {
+      var ss = SpreadsheetApp.openById(id);
+      PRIVATE_TABLES.forEach(function (name) { try { var sh = ss.getSheetByName(name); if (sh && sh.getLastRow() > 1) { sh.deleteRows(2, sh.getLastRow() - 1); cleaned.push(name); } } catch (e) { } });
+      Db.withSpreadsheet(ss, function () {
+        Db.all('Users').forEach(function (u) { try { if (u.role === 'super_admin') Db.update('Users', u.id, { pass_hash: '', salt: '', active: false, email: '' }); else Db.update('Users', u.id, { pass_hash: '', salt: '' }); } catch (e) { } });
+        SECRET_SETTINGS.forEach(function (k) { try { if (Db.setting(k, '') !== '') Db.setSetting(k, ''); } catch (e) { } });
+        Db.clearCache();
+      });
+    } catch (e2) { try { copy.setTrashed(true); } catch (e3) { } throw apiError_('Data ki copy saaf nahi ho payi, isliye hata di: ' + (e2 && e2.message ? e2.message : e2)); }
+    Audit.log(ctx, 'EXPORT', 'Clients', c.code, { file: copy.getName() });
+    return { file: copy.getName(), url: 'https://docs.google.com/spreadsheets/d/' + id, xlsx: 'https://docs.google.com/spreadsheets/d/' + id + '/export?format=xlsx', cleaned: cleaned };
+  }
+  /** { code } → us client ki Sheet ki copy abhi "GarmentFlow Backups" mein (code khaali = master). Har dukaan ki 14 copy rehti hain. */
+  function backupNow(ctx, p) {
+    guard_(ctx);
+    var code = Tenant.clean((p && p.code) || ''), sheetId = Db.ss().getId(), tag = 'master';
+    if (code) { var c = client_(code); if (!c.sheet_id) throw apiError_('Is client ki Sheet nahi mili'); sheetId = c.sheet_id; tag = c.code; }
+    try {
+      var it = DriveApp.getFoldersByName('GarmentFlow Backups'), folder = it.hasNext() ? it.next() : DriveApp.createFolder('GarmentFlow Backups');
+      var name = 'Backup ' + tag + ' ' + today_() + ' ' + nowIso_().slice(11, 16).replace(':', '');
+      DriveApp.getFileById(sheetId).makeCopy(name, folder);
+      var files = [], fi = folder.getFiles(); while (fi.hasNext()) { var f = fi.next(); if (f.getName().indexOf('Backup ' + tag + ' ') === 0) files.push(f); }
+      files.sort(function (a, b) { return a.getName() < b.getName() ? 1 : -1; }).slice(14).forEach(function (f) { f.setTrashed(true); });
+      Audit.log(ctx, 'BACKUP', 'Clients', tag, { file: name });
+      return { ok: true, file: name, kept: Math.min(14, files.length), folder: 'GarmentFlow Backups' };
+    } catch (e) { throw apiError_('Backup nahi ban paya: ' + (e && e.message ? e.message : e)); }
+  }
+  return { list: list, add: add, remove: remove, touch: touch, usageNight: usageNight, exportData: exportData, backupNow: backupNow };
+})();
+
+
+// ===== Series.gs =====
+/**
+ * Series — bill / challan / parchi ke number ki series dukaan apne hisaab se rakhe: aage ka hissa (prefix),
+ * peeche ka hissa (suffix), kitne ank (pad) aur kis number se shuru. {FY} likhne par saal apne aap aata hai (jaise 26-27).
+ * Saal wali series (invoice, bill, credit note, job work challan) har 1 April se naye number se chalti hai aur wahi banawat rakhti hai.
+ * GST ka niyam: number 16 akshar se lamba nahi, aur sirf A-Z, 0-9, / aur - .
+ * "Bina GST wale bill ki alag series": chalu ho to kachcha bill BILL series se banta hai, tax invoice INV se.
+ */
+var Series = (function () {
+  // key: [label, saal wali?, default prefix, default ank]
+  var KINDS = {
+    INV: ['Tax invoice / bill', true, 'INV/{FY}/', 4], BILL: ['Bina GST wala bill (alag series)', true, 'BILL/{FY}/', 4], CN: ['Credit note (maal wapsi)', true, 'CN/{FY}/', 4],
+    CH: ['Job work challan', true, 'JW/{FY}/', 4], PUR: ['Kharid', false, 'PUR/', 4], RCPT: ['Receipt (paisa aaya)', false, 'RCPT/', 4], PAY: ['Payment (paisa diya)', false, 'PAY/', 4],
+    HO: ['Bheja / mila ki parchi', false, 'H-', 5], LOT: ['Fabric lot', false, 'F-', 4], PR: ['Production request', false, 'PR-', 4], DESIGN: ['Design code', false, 'D-', 3], ADDA: ['Adda / lot ka code', false, 'ADDA-', 4]
+  };
+  var ORDER = ['INV', 'BILL', 'CN', 'CH', 'PUR', 'RCPT', 'PAY', 'HO', 'ADDA', 'LOT', 'PR', 'DESIGN'];
+  function key_(kind) { return KINDS[kind][1] ? kind + '_' + fyOf_() : kind; }
+  function kindOf(series) { return String(series).replace(/_\d{4}-\d{2}$/, ''); }
+  function fyShort_(series) { var m = String(series).match(/_(\d{4}-\d{2})$/); return (m ? m[1] : fyOf_()).slice(2); }
+  function fill_(s, series) { return String(s === undefined || s === null ? '' : s).split('{FY}').join(fyShort_(series)); }
+  function format(seq, n) { return fill_(seq.prefix, seq.series) + pad_(n, Number(seq.pad) || 4) + fill_(seq.suffix, seq.series); }
+  /** Saal wali series ki banawat, jo agle saal ki nayi series bhi apnayegi. */
+  function template(series) { var k = kindOf(series); if (!KINDS[k] || !KINDS[k][1]) return null; try { var t = JSON.parse(Db.setting('series_tpl_' + k, '') || 'null'); return t && t.prefix !== undefined ? t : null; } catch (e) { return null; } }
+  function row_(kind) {
+    var key = key_(kind), seq = Db.findOne('Sequences', 'series', key), t = template(key), d = KINDS[kind];
+    if (kind === 'ADDA') d = [d[0], d[1], String(Db.setting('term_adda', 'Adda')).toLowerCase() === 'lot' ? 'LOT-' : 'ADDA-', d[3]];
+    return seq ? { series: key, prefix: String(seq.prefix || ''), suffix: String(seq.suffix || ''), pad: Number(seq.pad) || d[3], next_no: Number(seq.next_no) || 1, _seq: seq }
+      : { series: key, prefix: t ? t.prefix : d[2], suffix: t ? (t.suffix || '') : '', pad: t ? (Number(t.pad) || d[3]) : d[3], next_no: 1, _seq: null };
+  }
+  /** Is series ke hisaab se `no` kaunsa number hai (na mile to 0). */
+  function numberOf(seq, no) { var a = fill_(seq.prefix, seq.series), b = fill_(seq.suffix, seq.series), s = String(no); if (s.indexOf(a) !== 0 || (b && s.slice(-b.length) !== b)) return 0; var mid = s.slice(a.length, s.length - b.length); return /^\d+$/.test(mid) ? Number(mid) : 0; }
+  function list(ctx) {
+    Db.invalidate('Sequences');
+    return { bill_separate: Db.setting('series_bill_separate', 'false') === 'true', fy: fyOf_().slice(2),
+      rows: ORDER.map(function (k) { var r = row_(k); return { kind: k, label: KINDS[k][0], yearly: KINDS[k][1], prefix: r.prefix, suffix: r.suffix, pad: r.pad, next_no: r.next_no, sample: format(r, r.next_no) }; }) };
+  }
+  /** { kind, prefix, suffix, pad, next_no }  and / or  { bill_separate: true | false } */
+  function save(ctx, p) {
+    if (p.bill_separate !== undefined) Db.setSetting('series_bill_separate', bool_(p.bill_separate) ? 'true' : 'false');
+    if (p.bill_separate !== undefined) ['INV', 'BILL'].forEach(function (k) { var key = key_(k); if (Db.findOne('Sequences', 'series', key)) Db.updateBy('Sequences', 'series', key, { check: true }); else { var r0 = row_(k); Db.insert('Sequences', { series: key, prefix: r0.prefix, next_no: 1, fy: fyOf_(), pad: r0.pad, suffix: r0.suffix, check: true }); } Db.invalidate('Sequences'); });
+    if (p.kind) {
+      if (!KINDS[p.kind]) throw apiError_('Ye series nahi mili');
+      var lock = LockService.getScriptLock(); lock.waitLock(10000);
+      try {
+        Db.invalidate('Sequences');
+        var cur = row_(p.kind), prefix = str_(p.prefix === undefined ? cur.prefix : p.prefix), suffix = str_(p.suffix === undefined ? cur.suffix : p.suffix);
+        var pad = Math.round(num_(p.pad === undefined || p.pad === '' ? cur.pad : p.pad)), next = Math.round(num_(p.next_no === undefined || p.next_no === '' ? cur.next_no : p.next_no));
+        if (!/^[A-Za-z0-9\/\-]*$/.test((prefix + suffix).split('{FY}').join(''))) throw apiError_('Number mein sirf A-Z, 0-9, / aur - chalte hain (GST ka niyam)');
+        if (p.kind === 'ADDA') { prefix = prefix.toUpperCase(); suffix = suffix.toUpperCase(); if ((prefix + suffix).indexOf('/') >= 0) throw apiError_('Adda / lot ke code mein / nahi chalta, kyunki bundle ka code isi ke aage / lagakar banta hai (jaise ADDA-0001/B1). - ka istemal karein'); }
+        if (!(pad >= 1 && pad <= 6)) throw apiError_('Ank 1 se 6 ke beech rakhein');
+        if (!(next >= 1)) throw apiError_('Shuru ka number 1 ya usse bada rakhein');
+        var after = { series: cur.series, prefix: prefix, suffix: suffix, pad: pad }, sample = format(after, next);
+        if (sample.length > 16) throw apiError_('Number 16 akshar se lamba ho raha hai (' + sample + '). GST mein 16 se zyada nahi chalta');
+        if (cur._seq && fill_(prefix, cur.series) === fill_(cur.prefix, cur.series) && fill_(suffix, cur.series) === fill_(cur.suffix, cur.series) && next < cur.next_no) throw apiError_('Is series mein ' + (cur.next_no - 1) + ' tak ke number ban chuke hain. Chhota number rakhna ho to aage ya peeche ka hissa bhi badlein, warna do kaagaz ka number ek ho jaayega');
+        if (cur._seq) Db.updateBy('Sequences', 'series', cur.series, { prefix: prefix, suffix: suffix, pad: pad, next_no: next, check: true });
+        else Db.insert('Sequences', { series: cur.series, prefix: prefix, next_no: next, fy: fyOf_(), pad: pad, suffix: suffix, check: true });
+        Db.invalidate('Sequences');
+        if (KINDS[p.kind][1]) { var fy = fyOf_().slice(2); Db.setSetting('series_tpl_' + p.kind, JSON.stringify({ prefix: prefix.split(fy).join('{FY}'), suffix: suffix.split(fy).join('{FY}'), pad: pad })); }
+        Audit.log(ctx, 'ALTER', 'Sequences', cur.series, { from: format(cur, cur.next_no), to: sample });
+      } finally { lock.releaseLock(); }
+    }
+    return list(ctx);
+  }
+  /** Bikri ke kaagaz ki series: tax invoice INV; bina GST wala bill BILL (agar alag series chalu hai) warna INV. */
+  function saleKind(gst) { return (!gst && Db.setting('series_bill_separate', 'false') === 'true') ? 'BILL' : 'INV'; }
+  /**
+   * Bikri ke bill / credit note ka agla number.
+   * Tez raasta: jab tak series ki banawat chhedi nahi gayi, number seedha milta hai (Sales tab padhna nahi padta).
+   * Banawat badalne ke baad (Sequences.check = true) hi dekha jaata hai ki wo number is saal pehle bana to nahi; bana ho to agla khaali number milta hai.
+   * Jab aage koi takkar bachi hi na ho to ye jaanch apne aap band ho jaati hai.
+   */
+  function nextSale(kind, date) {
+    var fy = fyOf_(date), key = kind + '_' + fy, def = kind + '/' + fy.slice(2) + '/', no = Db.nextNumber(key, def, 4), seq = Db.lastSeq();
+    if (!seq || !bool_(seq.check)) return no;
+    var used = {}, g = 0, top = 0, gone = Docs.hidden('sale');
+    Db.all('Sales').forEach(function (s) { if (gone[s.id] || fyOf_(s.date) !== fy) return; used[String(s.no)] = 1; var k = numberOf(seq, s.no); if (k > top) top = k; });
+    while (used[no] && g++ < 2000) no = Db.nextNumber(key, def, 4);
+    if (numberOf(seq, no) >= top) { try { Db.updateBy('Sequences', 'series', key, { check: '' }); } catch (e) { } }
+    return no;
+  }
+  return { list: list, save: save, format: format, template: template, saleKind: saleKind, nextSale: nextSale, numberOf: numberOf, KINDS: KINDS };
+})();
+
+
+// ===== Docs.gs =====
+/**
+ * Docs — bane hue kaagaz (bikri bill, kharid, receipt / payment, kharcha / journal) ko EDIT, CANCEL aur DELETE karna.
+ * Teen suvidha, teeno alag: doc_edit, doc_cancel, doc_delete.
+ *   - Har client ke liye shuru mein band aur LOCK rehti hain. Console se Super Admin kholta hai tabhi chalti hain.
+ *   - Uske baad bhi sirf wahi user kar sakta hai jise Super Admin ne ye ijaazat di ho (dukaan ka maalik khud kisi ko nahi de sakta).
+ * EDIT   : purana kaagaz poori tarah wapas hota hai (stock, khaata, baaki), phir naye data se WAHI NUMBER lekar dobara banta hai.
+ *          Naya na ban paye to purana jaisa tha waisa hi wapas ban jaata hai.
+ * DELETE : sirf series ka sabse aakhri number delete hota hai, aur wo number agle kaagaz ko mil jaata hai (number mein gap nahi banta).
+ * CANCEL : kaagaz "cancel" likhkar dikhta rehta hai, number wapas nahi milta.
+ * Jo kaagaz edit / delete hua uska purana roop "hidden" ho jaata hai: list mein nahi dikhta, par Sheet aur audit mein rehta hai.
+ */
+var Docs = (function () {
+  var MOD = { edit: 'doc_edit', cancel: 'doc_cancel', remove: 'doc_delete' };
+  function key_(type, id) { return type + ':' + id; }
+  /** Sabse naya yaad rakha hua data (DocMeta mein sirf jodte hain, padhte tabhi hain jab edit / delete ho). */
+  function meta_(type, id) { var k = key_(type, id), rows = Db.all('DocMeta'); for (var i = rows.length - 1; i >= 0; i--) if (rows[i].key === k) return rows[i]; return null; }
+  function allow(ctx, what) {
+    if (ctx.user.role !== 'super_admin') Profile.require(MOD[what]);
+    if (!Auth.can(ctx.user, MOD[what])) throw apiError_('Aapke paas is kaam ki ijaazat nahi hai (' + MOD[what] + ')', 403);
+  }
+  function allowed_(ctx, what) { try { allow(ctx, what); return true; } catch (e) { return false; } }
+  /** Edit ke baad naya data yaad rakho (sirf edit ke waqt; roz ke bill par koi extra write nahi). */
+  function remember(type, id, no, series, data) {
+    try {
+      var json = JSON.stringify(data || {}); if (json.length > 45000) json = '';
+      Db.appendRows('DocMeta', [{ key: key_(type, id), doc_type: type, doc_id: id, no: no, series: series, payload_json: json, updated_at: nowIso_() }]);
+    } catch (e) { console.error('Docs.remember ' + e); }
+  }
+  function hide_(type, id, no) { if (!hidden(type)[id]) Db.appendRows('DocHidden', [{ key: key_(type, id), doc_type: type, doc_id: id, no: no, at: nowIso_() }]); }
+  /** { id: true } un kaagazon ka jo edit / delete ho chuke. Chhota tab, cache mein rehta hai. */
+  function hidden(type) { var m = {}; Db.all('DocHidden').forEach(function (r) { if (r.doc_type === type) m[r.doc_id] = true; }); return m; }
+  function stored_(type, id) { var m = meta_(type, id); return m && m.payload_json ? parseJson_(m.payload_json, null) : null; }
+  function saleKey_(r) {
+    var m = meta_('sale', r.id); if (m && m.series) return m.series;
+    var fy = fyOf_(r.date), keys = ['INV_' + fy, 'BILL_' + fy], hit = keys.filter(function (k) { var s = Db.findOne('Sequences', 'series', k); return s && Series.numberOf(s, r.no) > 0; });
+    return hit[0] || keys[0];
+  }
+  function vrows_(vno) { return Db.all('Journal').filter(function (j) { return j.vno === vno; }); }
+  /** Edit / delete ke baad: purane bill par jitna paisa lag chuka tha wo naye bill par dikhe. */
+  function settled_(type, refId) { return Db.all('Bills').filter(function (b) { return b.bill_type === type && String(b.ref_id) === String(refId) && b.status !== 'void'; }).reduce(function (a, b) { return a + num_(b.settled); }, 0); }
+  function carry_(type, refId, amt) { if (!(amt > 0)) return; Db.all('Bills').filter(function (b) { return b.bill_type === type && String(b.ref_id) === String(refId) && b.status !== 'void'; }).forEach(function (b) { var take = Math.min(num_(b.amount), amt); amt = round2_(amt - take); Db.update('Bills', b.id, { settled: round2_(take), status: num_(b.amount) - take < 0.01 ? 'paid' : 'open' }); }); }
+
+  var T = {
+    sale: {
+      name: 'Bill', bills: 'Sale',
+      get: function (id) { var s = Db.byId('Sales', id); return s && s.doc_type !== 'credit_note' ? s : null; },
+      no: function (s) { return s.no; }, series: saleKey_, live: function (s) { return s.status !== 'void'; },
+      cancel: function (ctx, s, why) { Sales.cancel(ctx, { id: s.id, reason: why }); },
+      create: function (ctx, d) { d.received_now = 0; return Sales.create(ctx, d).sale.id; },
+      payload: function (s) { return stored_('sale', s.id) || { customer_id: s.party_id, date: String(s.date).slice(0, 10), transport: s.transport, notes: s.notes, lines: parseJson_(s.lines_json, []).map(function (l) { return { design_id: l.design_id, colour: l.colour, size: l.size, grade: l.grade, qty: l.qty, rate: l.rate, disc_pct: l.disc_pct, gst_rate: l.gst_rate }; }) }; }
+    },
+    purchase: {
+      name: 'Kharid', bills: 'Purchase',
+      get: function (id) { return Db.byId('Purchases', id); },
+      no: function (s) { return s.no; }, series: function () { return 'PUR'; }, live: function (s) { return s.status !== 'void'; },
+      cancel: function (ctx, s, why) { Fabric.cancelPurchase(ctx, { id: s.id, reason: why }); },
+      create: function (ctx, d) { d.paid_now = 0; return Fabric.purchase(ctx, d).purchase.id; },
+      payload: function (s) { return stored_('purchase', s.id) || { supplier: { id: s.supplier_id }, bill_no: s.bill_no, date: String(s.date).slice(0, 10), notes: s.notes, lines: parseJson_(s.lines_json, []).map(function (l) { return { item_id: l.item_id, item_name: l.item_name, unit: l.unit, qty: l.qty, rate: l.rate, gst_rate: l.gst_rate, shade: l.shade, width: l.width }; }) }; }
+    },
+    payment: {
+      name: 'Receipt / payment',
+      get: function (id) { return Db.byId('Payments', id); },
+      no: function (s) { return s.no; }, series: function (s) { return s.kind === 'payment' ? 'PAY' : 'RCPT'; }, live: function (s) { return s.status !== 'void'; },
+      cancel: function (ctx, s, why) { Accounts.cancelPayment(ctx, { id: s.id, reason: why }); },
+      create: function (ctx, d) { var r = Accounts.payment(ctx, d); return (r.payment || r).id; },
+      payload: function (s) { return stored_('payment', s.id) || { kind: s.kind, party_id: s.party_id, amount: num_(s.amount), ledger_id: s.ledger_id, date: String(s.date).slice(0, 10), ref_no: s.ref_no, notes: s.notes }; }
+    },
+    voucher: {
+      name: 'Voucher', idIsNo: true,
+      get: function (id) { var all = vrows_(id), live = all.filter(function (j) { return !bool_(j.void); }), rows = live.length ? live : all; return rows.length && ['Expense', 'Manual'].indexOf(rows[0].ref_type) >= 0 ? { id: id, rows: rows, vtype: rows[0].vtype, ref_type: rows[0].ref_type, date: String(rows[0].date).slice(0, 10) } : null; },
+      no: function (s) { return s.id; }, series: function (s) { return 'V_' + s.vtype; }, live: function (s) { return s.rows.some(function (j) { return !bool_(j.void); }); },
+      cancel: function (ctx, s, why) { Accounts.voidVoucher(ctx, { vno: s.id, reason: why }); },
+      create: function (ctx, d) { return (d.lines ? Accounts.journal(ctx, d) : Accounts.expense(ctx, d)).vno; },
+      payload: function (s) {
+        var live = s.rows.filter(function (j) { return !bool_(j.void); });
+        if (s.ref_type === 'Expense') { var dr = live.filter(function (j) { return num_(j.dr) > 0; })[0], cr = live.filter(function (j) { return num_(j.cr) > 0; })[0]; return { ledger_id: dr ? dr.ledger_id : '', paid_from: cr ? cr.ledger_id : '', amount: dr ? num_(dr.dr) : 0, date: s.date, notes: live[0] ? live[0].narration : '' }; }
+        return { vtype: s.vtype, date: s.date, narration: live[0] ? live[0].narration : '', lines: live.map(function (j) { return { ledger_id: j.ledger_id, ledger_name: j.ledger_name, dr: num_(j.dr), cr: num_(j.cr) }; }) };
+      }
+    }
+  };
+  function load_(type, id) {
+    var t = T[type]; if (!t) throw apiError_('Ye kaagaz nahi badla ja sakta');
+    var doc = t.get(id); if (!doc || hidden(type)[id]) throw apiError_(t.name + ' nahi mila', 404);
+    return { t: t, doc: doc, no: t.no(doc), series: t.series(doc) };
+  }
+  function isLast_(series, no) { Db.invalidate('Sequences'); var seq = Db.findOne('Sequences', 'series', series); return !!seq && Number(seq.next_no) > 1 && Series.format(seq, Number(seq.next_no) - 1) === String(no); }
+
+  function get(ctx, p) {
+    if (!allowed_(ctx, 'edit') && !allowed_(ctx, 'cancel') && !allowed_(ctx, 'remove')) throw apiError_('Aapke paas is kaam ki ijaazat nahi hai', 403);
+    var x = load_(p.type, p.id), live = x.t.live(x.doc), pay = live ? x.t.payload(x.doc) : null, last = isLast_(x.series, x.no);
+    return { type: p.type, id: p.id, no: x.no, live: live, payload: pay, last: last, can: { edit: live && !!pay && allowed_(ctx, 'edit'), cancel: live && allowed_(ctx, 'cancel'), remove: last && allowed_(ctx, 'remove') }, no_payload: live && !pay };
+  }
+  function cancel(ctx, p) {
+    allow(ctx, 'cancel');
+    var x = load_(p.type, p.id); if (!x.t.live(x.doc)) throw apiError_(x.t.name + ' pehle se cancel hai');
+    x.t.cancel(ctx, x.doc, str_(p.reason));
+    return { ok: true, no: x.no };
+  }
+  function remove(ctx, p) {
+    allow(ctx, 'remove');
+    var x = load_(p.type, p.id);
+    if (!isLast_(x.series, x.no)) throw apiError_('Sirf series ka sabse aakhri number delete ho sakta hai. ' + x.no + ' ke baad aur number ban chuke hain, ise cancel kar sakte hain');
+    if (x.t.live(x.doc)) x.t.cancel(ctx, x.doc, 'Delete' + (p.reason ? ': ' + str_(p.reason) : ''));
+    if (!x.t.idIsNo) hide_(p.type, p.id, x.no, x.series);      // jinka id hi number hai (voucher) unka number dobara chalega, isliye chhupana nahi
+    var seq = Db.findOne('Sequences', 'series', x.series);
+    Db.updateBy('Sequences', 'series', x.series, { next_no: Number(seq.next_no) - 1 }); Db.invalidate('Sequences');
+    Audit.log(ctx, 'DELETE', 'DocMeta', p.id, { type: p.type, no: x.no, reason: str_(p.reason) });
+    return { ok: true, no: x.no };
+  }
+  function edit(ctx, p) {
+    allow(ctx, 'edit');
+    var x = load_(p.type, p.id);
+    if (!x.t.live(x.doc)) throw apiError_('Cancel ho chuka ' + x.t.name + ' edit nahi ho sakta');
+    var old = x.t.payload(x.doc);
+    if (!old) throw apiError_('Ye ' + x.t.name + ' is suvidha ke aane se pehle ka hai, isliye seedha edit nahi hoga. Ise cancel karke naya bana lein');
+    var paid = x.t.bills ? settled_(x.t.bills, p.id) : 0, data = p.data || {}, newId;
+    x.t.cancel(ctx, x.doc, 'Edit' + (p.reason ? ': ' + str_(p.reason) : ''));
+    if (!x.t.idIsNo) hide_(p.type, p.id, x.no, x.series);
+    try { Db.forceNumber(x.series, x.no); newId = x.t.create(ctx, data); }
+    catch (e) {
+      try { Db.forceNumber(x.series, x.no); var backId = x.t.create(ctx, old); remember(p.type, backId, x.no, x.series, old); if (x.t.bills) carry_(x.t.bills, backId, paid); }
+      catch (e2) { Db.forceNumber(); throw apiError_('Naya ' + x.t.name + ' nahi ban paya (' + (e && e.message ? e.message : e) + ') aur purana wapas nahi aa paya (' + (e2 && e2.message ? e2.message : e2) + '). ' + x.no + ' abhi cancel haalat mein hai, ise dobara banayein'); }
+      Db.forceNumber();
+      throw apiError_((e && e.message ? e.message : String(e)) + ' · Kuch nahi badla, ' + x.no + ' pehle jaisa hi hai');
+    }
+    Db.forceNumber();
+    if (x.t.bills) carry_(x.t.bills, newId, paid);
+    var made = x.t.get(newId), no = made ? x.t.no(made) : x.no;      // series badal gayi ho (jaise bina GST se GST) to naya number
+    remember(p.type, newId, no, no === x.no ? x.series : '', data);
+    Audit.log(ctx, 'ALTER', 'DocMeta', newId, { type: p.type, no: no, was: x.no, edited_from: p.id, reason: str_(p.reason) });
+    return { ok: true, id: newId, no: no, old_no: x.no };
+  }
+  return { allow: allow, remember: remember, hidden: hidden, get: get, cancel: cancel, remove: remove, edit: edit };
+})();
+
+
+// ===== Partners.gs =====
+/**
+ * Partners — munafe ka batwara. Teen hisse, har ek alag se chalu / band:
+ *   1) Hissa % se batwara   → module "partner_share" (Console se har client ke liye chalu / band / lock)
+ *   2) Poonji par byaaj     → setting partner_interest, dar partner_interest_pct (% saal ka)
+ *   3) Partner ki salary    → setting partner_salary, har partner ki mahine ki rakam
+ * Hisaab: munafa − sab partner ki salary − sab ka byaaj = bacha munafa, jo hissa % se batta hai.
+ * Har partner ko salary + byaaj + hissa milta hai, uske Capital khaate mein jama.
+ * Salary aur byaaj munafa baantne ka tareeka hain, dukaan ka kharcha nahi, isliye P&L nahi badalta.
+ * Ek voucher: Dr "Profit Distributed to Partners", Cr har partner ka Capital khaata.
+ * Munafa: P&L ka aankda stock adjust kiye bina hota hai, isliye screen par final munafa khud likha ja sakta hai.
+ */
+var Partners = (function () {
+  var APPROP = 'Profit Distributed to Partners';
+  function strip_(r) { var o = {}; Object.keys(r).forEach(function (k) { if (k !== '_row') o[k] = r[k]; }); return o; }
+  function day_(s) { return String(s || '').slice(0, 10); }
+  function ms_(s) { var p = day_(s).split('-'); return Date.UTC(Number(p[0]), Number(p[1]) - 1, Number(p[2])); }
+  function months_(from, to) {
+    var a = ms_(from), b = ms_(to), tot = 0, d = new Date(a), y = d.getUTCFullYear(), m = d.getUTCMonth();
+    while (Date.UTC(y, m, 1) <= b) {
+      var first = Date.UTC(y, m, 1), last = Date.UTC(y, m + 1, 0), dim = Math.round((last - first) / 864e5) + 1, s = Math.max(first, a), e = Math.min(last, b);
+      if (e >= s) tot += (Math.round((e - s) / 864e5) + 1) / dim;
+      m++; if (m > 11) { m = 0; y++; }
+    }
+    return Math.round(tot * 100) / 100;
+  }
+  function settings_() { return { interest_on: Db.setting('partner_interest', 'false') === 'true', salary_on: Db.setting('partner_salary', 'false') === 'true', interest_pct: num_(Db.setting('partner_interest_pct', '12')) }; }
+  function cfgMap_() { var m = {}; Db.all('PartnerShare').forEach(function (r) { m[r.ledger_id] = r; }); return m; }
+  function ledgers_() { return Db.all('Ledgers').filter(function (l) { return l.group === 'Capital' && l.name !== APPROP && !l.party_id && String(l.active) !== 'false'; }); }
+  /** Ek partner ki poonji: `from` se pehle ka balance, aur [from, to] ka din-ba-din byaaj. */
+  function capital_(l, from, to, pct) {
+    var rows = Db.all('Journal').filter(function (j) { return j.ledger_id === l.id && !bool_(j.void); }).sort(function (a, b) { return day_(a.date) < day_(b.date) ? -1 : (day_(a.date) > day_(b.date) ? 1 : 0); });
+    var bal = -num_(l.opening), i = 0, n = rows.length;
+    while (i < n && day_(rows[i].date) < from) { bal += num_(rows[i].cr) - num_(rows[i].dr); i++; }
+    var start = round2_(bal), cur = from, sum = 0;
+    for (; i < n && day_(rows[i].date) <= to; i++) {
+      var dt = day_(rows[i].date);
+      if (dt > cur) { sum += Math.max(0, bal) * Math.round((ms_(dt) - ms_(cur)) / 864e5); cur = dt; }
+      bal += num_(rows[i].cr) - num_(rows[i].dr);
+    }
+    sum += Math.max(0, bal) * (Math.round((ms_(to) - ms_(cur)) / 864e5) + 1);
+    return { start: start, end: round2_(bal), interest: round2_(sum * pct / 36500) };
+  }
+  function config(ctx) {
+    Profile.require('partner_share');
+    var cfg = cfgMap_(), bal = Accounts.balances(), st = settings_();
+    var partners = ledgers_().map(function (l) { var c = cfg[l.id] || {}; return { ledger_id: l.id, name: l.name, share_pct: num_(c.share_pct), salary_monthly: num_(c.salary_monthly), capital: round2_(-(bal[l.id] || 0)) }; });
+    return { partners: partners, share_total: round2_(partners.reduce(function (a, p) { return a + p.share_pct; }, 0)), interest_on: st.interest_on, salary_on: st.salary_on, interest_pct: st.interest_pct };
+  }
+  /** { name, capital, date? } → naya partner (Capital khaata). Poonji ka voucher: Dr Opening Balance Difference, Cr partner (saal ke pehle din). */
+  function addPartner(ctx, p) {
+    Profile.require('partner_share');
+    var name = str_(p.name); if (!name) throw apiError_('Partner ka naam likhein');
+    if (num_(p.capital) < 0) throw apiError_('Poonji minus mein nahi ho sakti');
+    var l = Accounts.saveLedger(ctx, { name: name, group: 'Capital', opening: 0 });
+    if (num_(p.capital) > 0) Accounts.post(ctx, 'Journal', day_(p.date) || fyStart_(), [{ ledger: Accounts.ensure('Opening Balance Difference', 'Other'), dr: num_(p.capital) }, { ledger: l.id, cr: num_(p.capital) }], 'Partner ki poonji: ' + name, 'PartnerCapital', l.id);
+    return config(ctx);
+  }
+  /** { partners:[{ledger_id, share_pct, salary_monthly}], interest_on, salary_on, interest_pct } */
+  function saveConfig(ctx, p) {
+    Profile.require('partner_share');
+    var list = p.partners || [], tot = 0, ok = {};
+    ledgers_().forEach(function (l) { ok[l.id] = 1; });
+    list.forEach(function (x) { if (!ok[x.ledger_id]) throw apiError_('Partner ka khaata nahi mila'); if (num_(x.share_pct) < 0 || num_(x.salary_monthly) < 0) throw apiError_('Hissa aur salary minus mein nahi ho sakte'); tot += num_(x.share_pct); });
+    if (list.length && Math.abs(tot - 100) > 0.01) throw apiError_('Sab partner ka hissa milakar 100% hona chahiye. Abhi ' + round2_(tot) + '% hai');
+    list.forEach(function (x) { Db.upsertBy('PartnerShare', 'ledger_id', { ledger_id: x.ledger_id, share_pct: num_(x.share_pct), salary_monthly: num_(x.salary_monthly), updated_at: nowIso_() }); });
+    if ('interest_on' in p) Db.setSetting('partner_interest', bool_(p.interest_on) ? 'true' : 'false');
+    if ('salary_on' in p) Db.setSetting('partner_salary', bool_(p.salary_on) ? 'true' : 'false');
+    if ('interest_pct' in p) { if (num_(p.interest_pct) < 0 || num_(p.interest_pct) > 36) throw apiError_('Byaaj ki dar 0 se 36% ke beech rakhein'); Db.setSetting('partner_interest_pct', String(num_(p.interest_pct))); }
+    Audit.log(ctx, 'ALTER', 'PartnerShare', 'config', { partners: list.length, interest_on: p.interest_on, salary_on: p.salary_on, interest_pct: p.interest_pct });
+    return config(ctx);
+  }
+  /** { from, to, net_profit? } → poora hisaab, kuch save nahi hota. net_profit likha ho to wahi munafa maana jaata hai. */
+  function preview(ctx, p) {
+    Profile.require('partner_share');
+    var from = day_(p.from) || fyStart_(), to = day_(p.to) || today_();
+    if (from > to) throw apiError_('Tareekh ulti hai (kab se, kab tak)');
+    var st = settings_(), cfg = cfgMap_(), months = months_(from, to);
+    var books = round2_(Accounts.pnl(ctx, { from: from, to: to }).profit_before_stock);
+    var typed = !(p.net_profit === undefined || p.net_profit === null || String(p.net_profit) === ''), profit = typed ? round2_(num_(p.net_profit)) : books;
+    var rows = ledgers_().map(function (l) {
+      var c = cfg[l.id] || {}, cap = capital_(l, from, to, st.interest_on ? st.interest_pct : 0);
+      return { ledger_id: l.id, name: l.name, share_pct: num_(c.share_pct), capital_start: cap.start, capital_end: cap.end, interest: st.interest_on ? cap.interest : 0, salary: st.salary_on ? round2_(num_(c.salary_monthly) * months) : 0, share: 0, total: 0 };
+    });
+    var shareTot = rows.reduce(function (a, r) { return a + r.share_pct; }, 0);
+    var interestTot = round2_(rows.reduce(function (a, r) { return a + r.interest; }, 0)), salaryTot = round2_(rows.reduce(function (a, r) { return a + r.salary; }, 0));
+    var divisible = round2_(profit - interestTot - salaryTot), given = 0, big = null;
+    rows.forEach(function (r) { r.share = round2_(divisible * r.share_pct / 100); given += r.share; if (!big || r.share_pct > big.share_pct) big = r; });
+    if (big && Math.abs(shareTot - 100) < 0.01) big.share = round2_(big.share + (divisible - given));
+    rows.forEach(function (r) { r.total = round2_(r.interest + r.salary + r.share); });
+    var warn = [];
+    if (!rows.length) warn.push('Abhi koi partner nahi bana. Upar "Naya partner" se banayein');
+    else if (Math.abs(shareTot - 100) > 0.01) warn.push('Sab partner ka hissa milakar 100% nahi hai (abhi ' + round2_(shareTot) + '%). Pehle hissa set karein');
+    if (!typed) warn.push('Khaate ka munafa stock adjust kiye bina hai. Final munafa alag ho to upar khud likh dein');
+    if (divisible < 0 && profit > 0) warn.push('Salary aur byaaj milakar munafe se zyada hain. Bacha hua ghaata hissa ke hisaab se partner mein bat jaayega');
+    if (profit < 0) warn.push('Is dauraan ghaata hai. Ghaata hissa ke hisaab se har partner ki poonji se ghatega');
+    var clash = Db.all('ProfitShares').filter(function (x) { return x.status === 'Done' && !(day_(x.to_date) < from || day_(x.from_date) > to); })[0];
+    return { from: from, to: to, months: months, books_profit: books, net_profit: profit, typed: typed, interest_on: st.interest_on, salary_on: st.salary_on, interest_pct: st.interest_pct, interest_total: interestTot, salary_total: salaryTot, divisible: divisible, rows: rows, share_total: round2_(shareTot), warnings: warn, already: clash ? { id: clash.id, from: day_(clash.from_date), to: day_(clash.to_date) } : null };
+  }
+  /** { from, to, net_profit?, date, notes } → batwara partner ke Capital khaate mein chadh jaata hai. */
+  function distribute(ctx, p) {
+    var v = preview(ctx, p);
+    if (!v.rows.length) throw apiError_('Koi partner nahi hai');
+    if (Math.abs(v.share_total - 100) > 0.01) throw apiError_('Sab partner ka hissa milakar 100% hona chahiye. Abhi ' + v.share_total + '% hai');
+    if (v.already) throw apiError_('Is dauraan ka batwara pehle ho chuka hai (' + v.already.from + ' se ' + v.already.to + '). Pehle use hatayein, ya alag tareekh chunein');
+    var total = round2_(v.rows.reduce(function (a, r) { return a + r.total; }, 0));
+    if (!v.rows.some(function (r) { return Math.abs(r.total) > 0.01; })) throw apiError_('Baantne ko kuch nahi hai (munafa ₹0)');
+    var id = Db.newId('PD'), date = day_(p.date) || v.to, appr = Accounts.ensure(APPROP, 'Capital'), lines = [];
+    v.rows.forEach(function (r) { if (r.total > 0) lines.push({ ledger: r.ledger_id, cr: r.total }); else if (r.total < 0) lines.push({ ledger: r.ledger_id, dr: -r.total }); });
+    if (total > 0) lines.push({ ledger: appr, dr: total }); else if (total < 0) lines.push({ ledger: appr, cr: -total });
+    Accounts.post(ctx, 'ProfitShare', date, lines, 'Munafe ka batwara ' + v.from + ' se ' + v.to, 'ProfitShare', id);
+    var rec = { id: id, date: date, from_date: v.from, to_date: v.to, net_profit: v.net_profit, interest_total: v.interest_total, salary_total: v.salary_total, divisible: v.divisible, rows_json: JSON.stringify(v.rows), status: 'Done', notes: str_(p.notes), created_at: nowIso_(), created_by: ctx.user.id };
+    Db.insert('ProfitShares', rec);
+    Audit.log(ctx, 'INSERT', 'ProfitShares', id, { from: v.from, to: v.to, net_profit: v.net_profit, total: total });
+    try { Notify.staff('accounts', 'Munafe ka batwara ho gaya', v.from + ' se ' + v.to + ' · munafa ₹' + v.net_profit + ' · ' + v.rows.map(function (r) { return r.name + ' ₹' + r.total; }).join(', '), '#/partners', 'partner'); } catch (e) { }
+    return view_(rec);
+  }
+  function view_(r) { var o = strip_(r); o.rows = parseJson_(r.rows_json, []); delete o.rows_json; return o; }
+  function list(ctx) { Profile.require('partner_share'); return Db.all('ProfitShares').filter(function (r) { return r.status === 'Done'; }).map(view_).sort(function (a, b) { return a.to_date < b.to_date ? 1 : -1; }); }
+  /** Galti se hua batwara hatao: voucher radd, partner ki poonji pehle jaisi. */
+  function cancel(ctx, p) {
+    Profile.require('partner_share');
+    var r = Db.byId('ProfitShares', p.id); if (!r || r.status !== 'Done') throw apiError_('Ye batwara nahi mila');
+    Accounts.voidRef(ctx, 'ProfitShare', r.id);
+    Db.update('ProfitShares', r.id, { status: 'Cancelled', notes: (r.notes ? r.notes + ' · ' : '') + 'Hataya' + (p.reason ? ': ' + str_(p.reason) : '') });
+    Audit.log(ctx, 'DELETE', 'ProfitShares', r.id, { from: day_(r.from_date), to: day_(r.to_date), reason: str_(p.reason) });
+    return { ok: true };
+  }
+  return { config: config, addPartner: addPartner, saveConfig: saveConfig, preview: preview, distribute: distribute, list: list, cancel: cancel };
+})();
+
+
+// ===== Pdf.gs =====
+/**
+ * Pdf — bill ka PDF Google Drive mein banta hai, link browser mein khulta hai (wahin se download / print), aur email par bhi ja sakta hai.
+ * Module "bill_pdf": Console se har client ke liye chalu / band / lock.
+ * Drive folder: "<dukaan ka naam> Bills" ▸ saal-mahina. File ko "link wala dekh sakta hai" kiya jaata hai taaki grahak ko bhi bheja ja sake.
+ */
+var Pdf = (function () {
+  var CSS = 'body{font-family:Arial,Helvetica,sans-serif;color:#000;font-size:12px}h1{font-size:18px;margin:0}h2{font-size:14px;margin:0}table{width:100%;border-collapse:collapse;margin-top:6px}th,td{border:1px solid #444;padding:4px 6px;text-align:left;font-size:11.5px}th{background:#eee}.r{text-align:right}.hd td{border:0;border-bottom:2px solid #000;padding:0 0 6px 0;vertical-align:top}.sign td{border:0;padding-top:34px;font-size:11px}';
+  function f2_(n) { return num_(n).toFixed(2); }
+  function money_(n) { var x = Math.round(num_(n)).toString(), l3 = x.slice(-3), rest = x.slice(0, -3); return 'Rs ' + (rest ? rest.replace(/\B(?=(\d{2})+(?!\d))/g, ',') + ',' : '') + l3; }
+  function date_(d) { var m = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'], p = String(d).slice(0, 10).split('-'); return p.length === 3 ? Number(p[2]) + ' ' + m[Number(p[1]) - 1] + ' ' + p[0] : String(d); }
+  function terms_(text) { var ls = String(text || '').split(/\r?\n/).map(function (x) { return x.trim(); }).filter(String); return ls.length ? '<div style="font-size:10.5px;margin-top:6px">' + (ls.length > 1 ? '<b>Terms</b><br>' : '') + ls.map(function (x, i) { return (ls.length > 1 ? (i + 1) + '. ' : '') + esc_(x); }).join('<br>') + '</div>' : ''; }
+  /** Wahi bill jo screen se print hota hai. */
+  function html(s) {
+    var st = function (k) { return Db.setting(k, ''); }, shop = st('shop_name') || PRODUCT.name;
+    var gst = s.doc_type === 'invoice' || (s.doc_type === 'credit_note' && (num_(s.cgst) + num_(s.igst)) > 0), title = s.doc_type === 'credit_note' ? 'CREDIT NOTE' : (gst ? 'TAX INVOICE' : 'BILL / ESTIMATE'), span = gst ? 6 : 4;
+    var rows = s.lines.map(function (l, i) { return '<tr><td>' + (i + 1) + '</td><td>' + esc_(l.design_name) + [l.colour, l.size, l.grade === 'B' ? 'B-grade' : ''].filter(String).map(function (x) { return ' · ' + esc_(x); }).join('') + '</td>' + (gst ? '<td>' + esc_(l.hsn || '') + '</td>' : '') + '<td class="r">' + esc_(l.qty) + '</td><td class="r">' + f2_(l.rate) + '</td>' + (gst ? '<td class="r">' + esc_(l.gst_rate) + '%</td>' : '') + '<td class="r">' + f2_(l.amount) + '</td></tr>'; }).join('');
+    var line = function (k, v) { return '<tr><th colspan="' + span + '" class="r">' + k + '</th><td class="r">' + v + '</td></tr>'; };
+    var tot = line('Taxable', f2_(s.taxable)) + (num_(s.cgst) ? line('CGST', f2_(s.cgst)) + line('SGST', f2_(s.sgst)) : '') + (num_(s.igst) ? line('IGST', f2_(s.igst)) : '') + (num_(s.round_off) ? line('Round off', f2_(s.round_off)) : '') + line('TOTAL', '<b>' + money_(s.total) + '</b>');
+    return '<html><head><meta charset="utf-8"><style>' + CSS + '</style></head><body>' +
+      '<table class="hd"><tr><td><h1>' + esc_(shop) + '</h1><div>' + esc_([st('shop_address'), st('shop_city')].filter(String).join(', ')) + '</div><div>' + (st('shop_phone') ? 'Ph: ' + esc_(st('shop_phone')) + ' ' : '') + (st('shop_gstin') ? ' GSTIN: ' + esc_(st('shop_gstin')) : '') + '</div></td><td class="r"><h2>' + title + '</h2>' + (s.status === 'cancelled' ? '<div><b>CANCELLED</b></div>' : '') + '</td></tr></table>' +
+      '<table><tr><th>No.</th><td>' + esc_(s.no) + '</td><th>Date</th><td>' + esc_(date_(s.date)) + '</td></tr><tr><th>Buyer</th><td colspan="3"><b>' + esc_(s.cust_name) + '</b>' + (s.cust_address ? '<br>' + esc_(s.cust_address) : '') + (s.cust_mobile ? '<br>Ph: ' + esc_(s.cust_mobile) : '') + (s.cust_gstin ? '<br>GSTIN: ' + esc_(s.cust_gstin) : '') + '</td></tr>' + (s.transport ? '<tr><th>Transport</th><td colspan="3">' + esc_(s.transport) + '</td></tr>' : '') + '</table>' +
+      '<table><tr><th>#</th><th>Item</th>' + (gst ? '<th>HSN</th>' : '') + '<th class="r">Pcs</th><th class="r">Rate</th>' + (gst ? '<th class="r">GST</th>' : '') + '<th class="r">Amount</th></tr>' + rows + tot + '</table>' +
+      (st('bank_account') ? '<p style="margin-top:6px">Bank: ' + esc_(st('bank_name')) + ' · A/c ' + esc_(st('bank_account')) + ' · IFSC ' + esc_(st('bank_ifsc')) + (st('upi_id') ? ' · UPI ' + esc_(st('upi_id')) : '') + '</p>' : '') + terms_(st('invoice_terms')) +
+      '<table class="sign"><tr><td>Receiver</td><td class="r">For ' + esc_(shop) + '</td></tr></table></body></html>';
+  }
+  function folder_(sub) {
+    var rootName = (Db.setting('shop_name', '') || Tenant.current().code || 'Shop') + ' Bills';
+    var it = DriveApp.getFoldersByName(rootName), root = it.hasNext() ? it.next() : DriveApp.createFolder(rootName);
+    var it2 = root.getFoldersByName(sub); return it2.hasNext() ? it2.next() : root.createFolder(sub);
+  }
+  function idOf_(url) { var m = String(url || '').match(/\/d\/([^\/]+)/); return m ? m[1] : ''; }
+  /** { id, fresh? } → { url (browser mein khulta hai), download, file_id } */
+  function link(ctx, p) {
+    Profile.require('bill_pdf');
+    var rec = Db.byId('Sales', p.id); if (!rec) throw apiError_('Bill nahi mila', 404);
+    var id = idOf_(rec.pdf_url);
+    if (!id || p.fresh) {
+      var s = Sales.get(ctx, { id: rec.id }), file;
+      try {
+        var blob = Utilities.newBlob(html(s), 'text/html', 'bill.html').getAs('application/pdf').setName(String(s.no).replace(/[\/\\]/g, '-') + ' ' + String(s.cust_name || '').slice(0, 40) + '.pdf');
+        file = folder_(String(s.date).slice(0, 7)).createFile(blob);
+        try { file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); } catch (e0) { }
+      } catch (e) { throw apiError_('PDF nahi ban paya: ' + (e && e.message ? e.message : e)); }
+      if (id) { try { DriveApp.getFileById(id).setTrashed(true); } catch (e1) { } }
+      id = file.getId(); Db.update('Sales', rec.id, { pdf_url: 'https://drive.google.com/file/d/' + id + '/view' });
+    }
+    return { url: 'https://drive.google.com/file/d/' + id + '/view', download: 'https://drive.google.com/uc?export=download&id=' + id, file_id: id };
+  }
+  /** { id, to } → bill ka PDF email par (PDF saath mein laga hota hai). to khaali ho to dukaan ka email. */
+  function email(ctx, p) {
+    Profile.require('bill_pdf');
+    var to = str_(p.to) || Db.setting('shop_email', '');
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) throw apiError_('Email sahi likhein');
+    var r = link(ctx, { id: p.id }), s = Db.byId('Sales', p.id), shop = Db.setting('shop_name', '') || PRODUCT.name;
+    var msg = { to: to, subject: '[' + shop + '] ' + (s.doc_type === 'credit_note' ? 'Credit note ' : 'Bill ') + s.no + ' · ' + money_(s.total), htmlBody: '<p>' + esc_(shop) + '</p><p>' + (s.doc_type === 'credit_note' ? 'Credit note' : 'Bill') + ' <b>' + esc_(s.no) + '</b> · ' + esc_(s.cust_name || '') + ' · <b>' + money_(s.total) + '</b></p><p><a href="' + r.url + '">Bill kholne ke liye yahan dabayein (PDF)</a></p>' };
+    try { msg.attachments = [DriveApp.getFileById(r.file_id).getBlob()]; } catch (e) { }
+    try { MailApp.sendEmail(msg); } catch (e2) { throw apiError_('Email nahi gaya: ' + (e2 && e2.message ? e2.message : e2)); }
+    Audit.log(ctx, 'ALTER', 'Sales', s.id, { emailed_to: to });
+    return { ok: true, to: to, url: r.url };
+  }
+  return { html: html, link: link, email: email };
 })();
 
 
@@ -3688,7 +4423,7 @@ function doGet(e) {
 }
 
 function doPost(e) {
-  if (e && e.parameter && e.parameter.src === 'tg') { try { Tenant.resolve(''); } catch (x) { } return Telegram.webhook(e); }
+  if (e && e.parameter && e.parameter.src === 'tg') { try { Tenant.resolve(''); } catch (x) { } var tgOut = Telegram.webhook(e); try { Db.flushDirty(); } catch (x0) { } return tgOut; }
   var started = Date.now(), req = {};
   try { req = JSON.parse((e.postData && e.postData.contents) || '{}'); } catch (err) { return json_({ ok: false, error: 'Bad JSON' }); }
   var action = String(req.action || ''), data = req.data || {};
@@ -3709,6 +4444,9 @@ function doPost(e) {
     if (route.w && Tenant.readOnly() && !(ctx.user && ctx.user.role === 'super_admin')) throw apiError_('Software ka plan khatam ho gaya hai — abhi sirf dekh sakte hain. ' + PRODUCT.name + ' se baat karein.', 402);
     // Old data lives in archive sheets. A read that needs it (old date range, or a record no longer in the working sheet) is simply
     // run again with history switched on — the screen that asked never knows the difference.
+    // Padhne wali screen: wahi sawaal, wahi user, beech mein koi write nahi → jawab cache se (koi Sheet padhi hi nahi jaati)
+    var ck = (!route.w && Fast.on(action)) ? Fast.key(ctx, action, data) : '';
+    if (ck) { var hitJson = Fast.get(ck); if (hitJson) return ContentService.createTextOutput('{"ok":true,"data":' + hitJson + ',"ms":' + (Date.now() - started) + ',"cached":true,"version":' + JSON.stringify(PRODUCT.version) + '}').setMimeType(ContentService.MimeType.JSON); }
     var run = function () { return route.fn(ctx, data); }, hist = route.w ? null : Archive.need(action, data), result;
     try { result = hist ? Db.withHistory(hist, run) : run(); }
     catch (e1) {
@@ -3717,13 +4455,37 @@ function doPost(e) {
       result = Db.withHistory(old, run);
     }
     if (route.w) { try { Notify.flush(); } catch (x2) { } }
-    return json_({ ok: true, data: localize_(result), ms: Date.now() - started, version: PRODUCT.version });
+    var outData = localize_(result);
+    if (ck) Fast.put(ck, outData);
+    Db.flushDirty();
+    return json_({ ok: true, data: outData, ms: Date.now() - started, version: PRODUCT.version });
   } catch (err) {
+    try { Db.flushDirty(); } catch (x3) { }
     var code = err.code || 500;
     if (code === 500) console.error(action + ': ' + (err.stack || err));
-    return json_({ ok: false, error: tr_(err.message || String(err)), code: code, reason: err.reason || '' });
+    return json_({ ok: false, error: Words.apply(tr_(err.message || String(err))), code: code, reason: err.reason || '' });
   }
 }
+
+/**
+ * Fast — padhne wali screen ke jawab 5 minute rakhe jaate hain: dukaan + data version + user + bhasha + sawaal.
+ * Data version us dukaan ki sheet mein KISI BHI write par badal jaata hai (Db.w_): app se, Telegram se ya raat ke kaam se.
+ * Isliye cache wala jawab tabhi chalta hai jab tak kuch badla nahi. 90 KB se bada jawab cache nahi hota.
+ */
+var Fast = (function () {
+  var OK = /^(masters\.all|fabric\.(overview|purchases)|pr\.(list|get)|adda\.(list|get)|finished\.stock|move\.transit|shortage\.list|parchi\.(list|get)|samples\.pending|jobwork\.list|statement\.get|payment\.list|outstanding\.list|sales\.(list|get)|ledgers\.list|accounts\.(book|trialBalance|pnl|balanceSheet)|locks\.list|reports\.(dashboard|karigars|scorecard|fabricAverage|shortage|costing|wip|daybook|gst)|series\.list|partners\.(config|preview|list)|profile\.get|users\.list|kg\.(home|targets))$/;
+  function on(action) { return OK.test(action) && typeof __NOFAST === 'undefined'; }
+  function key(ctx, action, data) {
+    try {
+      var raw = [ctx.user ? ctx.user.id : '', action, JSON.stringify(data || {}), today_(), REQ_LANG].join('|');
+      var dig = Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, raw, Utilities.Charset.UTF_8)).slice(0, 22);
+      return 'gfr_' + Db.ss().getId().slice(-12) + '_' + Db.version() + '_' + dig;
+    } catch (e) { return ''; }
+  }
+  function get(k) { try { return CacheService.getScriptCache().get(k); } catch (e) { return null; } }
+  function put(k, result) { try { var s = JSON.stringify(result === undefined ? null : result); if (s.length < 90000) CacheService.getScriptCache().put(k, s, 300); } catch (e) { } }
+  return { on: on, key: key, get: get, put: put };
+})();
 
 function mv_(action, fn) { return function (ctx, d) { return Move.run(ctx, action, d, fn); }; }
 
@@ -3761,7 +4523,7 @@ var ROUTES = {
   'fabric.overview': { perm: 'fabric', fn: function (ctx) { return Fabric.overview(ctx); } },
   'fabric.purchase': { perm: 'purchase', w: 1, fn: function (ctx, d) { return Fabric.purchase(ctx, d); } },
   'fabric.purchases': { perm: 'purchase', fn: function (ctx, d) { return Fabric.listPurchases(ctx, d); } },
-  'fabric.cancelPurchase': { perm: 'delete', w: 1, fn: function (ctx, d) { return Fabric.cancelPurchase(ctx, d); } },
+  'fabric.cancelPurchase': { perm: 'doc_cancel', w: 1, fn: function (ctx, d) { Docs.allow(ctx, 'cancel'); return Fabric.cancelPurchase(ctx, d); } },
   'fabric.issue': { perm: 'fabric', w: 1, fn: function (ctx, d) { return Fabric.issue(ctx, d); } },
   'fabric.return': { perm: 'fabric', w: 1, fn: function (ctx, d) { return Fabric.returnFabric(ctx, d); } },
   'fabric.count': { perm: 'fabric', w: 1, fn: function (ctx, d) { return Fabric.count(ctx, d); } },
@@ -3789,7 +4551,7 @@ var ROUTES = {
   'move.ready': { k: 1, w: 1, fn: mv_('ready', Move.ready) },
   'move.confirm': { k: 1, w: 1, fn: mv_('confirm', Move.confirmHolding) },
   'move.transit': { perm: 'entry', fn: function () { var ad = Db.index('Adda'); return Db.all('Handovers').filter(function (h) { return h.status === 'transit'; }).map(function (h) { var o = strip_(h), a = ad[h.adda_id] || {}; o.adda_code = a.code; o.design_name = a.design_name; o.colour = a.colour; o.days = daysBetween_(h.date); return o; }).sort(function (x, y) { return x.sent_at < y.sent_at ? 1 : -1; }); } },
-  'move.void': { perm: 'delete', w: 1, fn: mv_('void', Move.voidHandover) },
+  'move.void': { perm: 'doc_cancel', w: 1, fn: function (ctx, d) { Docs.allow(ctx, 'cancel'); return mv_('void', Move.voidHandover)(ctx, d); } },
   'request.create': { perm: 'entry', mod: 'urgent', w: 1, fn: function (ctx, d) { return Move.request(ctx, d); } },
   'request.respond': { k: 1, w: 1, fn: function (ctx, d) { return Move.respond(ctx, d); } },
   'scan.resolve': { perm: 'entry', mod: 'qr', fn: function (ctx, d) { return Karigar.scan(ctx, d); } },
@@ -3811,26 +4573,26 @@ var ROUTES = {
   'statement.get': { k: 1, fn: function (ctx, d) { if (ctx.user.role !== 'karigar') Auth.require(ctx.user, 'money'); return Money.statement(ctx, d); } },
   'payment.create': { perm: 'money', w: 1, fn: function (ctx, d) { return Accounts.payment(ctx, d); } },
   'payment.list': { perm: 'money', fn: function (ctx, d) { return Accounts.listPayments(ctx, d); } },
-  'payment.cancel': { perm: 'delete', w: 1, fn: function (ctx, d) { return Accounts.cancelPayment(ctx, d); } },
+  'payment.cancel': { perm: 'doc_cancel', w: 1, fn: function (ctx, d) { Docs.allow(ctx, 'cancel'); return Accounts.cancelPayment(ctx, d); } },
   'outstanding.list': { perm: 'money', fn: function (ctx, d) { return Accounts.outstanding(ctx, d); } },
   // ---- sales ----
   'sales.create': { perm: 'sale', mod: 'sales', w: 1, fn: function (ctx, d) { return Sales.create(ctx, d); } },
   'sales.list': { perm: 'sale', mod: 'sales', fn: function (ctx, d) { return Sales.list(ctx, d); } },
   'sales.get': { perm: 'sale', mod: 'sales', fn: function (ctx, d) { return Sales.get(ctx, d); } },
-  'sales.cancel': { perm: 'delete', mod: 'sales', w: 1, fn: function (ctx, d) { return Sales.cancel(ctx, d); } },
+  'sales.cancel': { perm: 'doc_cancel', mod: 'sales', w: 1, fn: function (ctx, d) { Docs.allow(ctx, 'cancel'); return Sales.cancel(ctx, d); } },
   'sales.return': { perm: 'sale', mod: 'sales', w: 1, fn: function (ctx, d) { return Sales.returnBill(ctx, d); } },
   // ---- accounts ----
   'ledgers.list': { perm: 'accounts', fn: function (ctx) { return Accounts.ledgers(ctx); } },
   'ledgers.save': { perm: 'accounts', w: 1, fn: function (ctx, d) { return Accounts.saveLedger(ctx, d); } },
   'accounts.expense': { perm: 'accounts', w: 1, fn: function (ctx, d) { return Accounts.expense(ctx, d); } },
   'accounts.journal': { perm: 'accounts', mod: 'accounting', w: 1, fn: function (ctx, d) { return Accounts.journal(ctx, d); } },
-  'accounts.voidVoucher': { perm: 'delete', w: 1, fn: function (ctx, d) { return Accounts.voidVoucher(ctx, d); } },
+  'accounts.voidVoucher': { perm: 'doc_cancel', w: 1, fn: function (ctx, d) { Docs.allow(ctx, 'cancel'); return Accounts.voidVoucher(ctx, d); } },
   'accounts.book': { perm: 'money', fn: function (ctx, d) { return Accounts.book(ctx, d); } },
   'accounts.trialBalance': { perm: 'accounts', mod: 'accounting', fn: function (ctx, d) { return Accounts.trialBalance(ctx, d); } },
   'accounts.pnl': { perm: 'accounts', mod: 'accounting', fn: function (ctx, d) { return Accounts.pnl(ctx, d); } },
   'accounts.balanceSheet': { perm: 'accounts', mod: 'accounting', fn: function (ctx, d) { return Accounts.balanceSheet(ctx, d); } },
   'locks.list': { perm: 'accounts', fn: function () { return Db.all('PeriodLocks').map(strip_); } },
-  'locks.set': { perm: 'gst', w: 1, fn: function (ctx, d) { return Accounts.setLock(ctx, d); } },
+  'locks.set': { perm: 'lock', w: 1, fn: function (ctx, d) { return Accounts.setLock(ctx, d); } },
   // ---- reports ----
   'reports.dashboard': { perm: 'entry', fn: function (ctx, d) { return Reports.dashboard(ctx, d); } },
   'reports.karigars': { perm: 'entry', fn: function (ctx, d) { return Reports.karigars(ctx, d); } },
@@ -3848,6 +4610,23 @@ var ROUTES = {
   'tally.mark': { perm: 'gst', mod: 'tally', w: 1, fn: function (ctx, d) { return Tally.mark(ctx, d); } },
   'audit.history': { perm: 'users', fn: function (ctx, d) { return Audit.history(ctx, d); } },
   // ---- settings / setup ----
+  'docs.get': { fn: function (ctx, d) { return Docs.get(ctx, d); } },
+  'docs.cancel': { perm: 'doc_cancel', w: 1, fn: function (ctx, d) { return Docs.cancel(ctx, d); } },
+  'docs.remove': { perm: 'doc_delete', w: 1, fn: function (ctx, d) { return Docs.remove(ctx, d); } },
+  'docs.edit': { perm: 'doc_edit', w: 1, fn: function (ctx, d) { return Docs.edit(ctx, d); } },
+  'series.list': { perm: 'settings', fn: function (ctx) { return Series.list(ctx); } },
+  'series.save': { perm: 'settings', w: 1, fn: function (ctx, d) { return Series.save(ctx, d); } },
+  'partners.config': { perm: 'accounts', mod: 'partner_share', fn: function (ctx) { return Partners.config(ctx); } },
+  'partners.add': { perm: 'accounts', mod: 'partner_share', w: 1, fn: function (ctx, d) { return Partners.addPartner(ctx, d); } },
+  'partners.saveConfig': { perm: 'accounts', mod: 'partner_share', w: 1, fn: function (ctx, d) { return Partners.saveConfig(ctx, d); } },
+  'partners.preview': { perm: 'accounts', mod: 'partner_share', fn: function (ctx, d) { return Partners.preview(ctx, d); } },
+  'partners.distribute': { perm: 'accounts', mod: 'partner_share', w: 1, fn: function (ctx, d) { return Partners.distribute(ctx, d); } },
+  'partners.list': { perm: 'accounts', mod: 'partner_share', fn: function (ctx) { return Partners.list(ctx); } },
+  'partners.cancel': { perm: 'accounts', mod: 'partner_share', w: 1, fn: function (ctx, d) { return Partners.cancel(ctx, d); } },
+  'pdf.link': { perm: 'sale', mod: 'bill_pdf', w: 1, fn: function (ctx, d) { return Pdf.link(ctx, d); } },
+  'pdf.email': { perm: 'sale', mod: 'bill_pdf', w: 1, fn: function (ctx, d) { return Pdf.email(ctx, d); } },
+  'clients.backup': { perm: 'console', fn: function (ctx, d) { return Biz.backupNow(ctx, d); } },
+  'words.save': { perm: 'settings', w: 1, fn: function (ctx, d) { return Words.save(ctx, d); } },
   'settings.save': { perm: 'settings', w: 1, fn: function (ctx, d) { return Settings.save(ctx, d); } },
   'setup.apply': { perm: 'settings', w: 1, fn: function (ctx, d) { return Settings.setup(ctx, d); } },
   'profile.get': { fn: function () { return Profile.map(); } },
@@ -3860,6 +4639,10 @@ var ROUTES = {
   'clients.provision': { perm: 'console', fn: function (ctx, d) { return Admin.provision(ctx, d); } },
   'clients.profile': { perm: 'console', fn: function (ctx, d) { return Admin.clientProfile(ctx, d); } },
   'clients.setProfile': { perm: 'console', fn: function (ctx, d) { return Admin.clientSetProfile(ctx, d); } },
+  'billing.list': { perm: 'console', fn: function (ctx, d) { return Biz.list(ctx, d); } },
+  'billing.add': { perm: 'console', fn: function (ctx, d) { return Biz.add(ctx, d); } },
+  'billing.remove': { perm: 'console', fn: function (ctx, d) { return Biz.remove(ctx, d); } },
+  'clients.export': { perm: 'console', fn: function (ctx, d) { return Biz.exportData(ctx, d); } },
   'admin.health': { perm: 'console', fn: function (ctx) { return Admin.health(ctx); } },
   'admin.archive': { perm: 'console', fn: function () { return Admin.archive(true); } },
   'admin.backup': { perm: 'console', fn: function () { return Admin.backup(); } },
