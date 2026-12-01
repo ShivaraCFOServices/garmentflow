@@ -1,5 +1,5 @@
 /* Service worker: app-shell cache (works offline) + instant update. Bump CACHE on each release. */
-var CACHE = 'gf-v1.6.0';
+var CACHE = 'gf-v1.8.0';
 var SHELL = ['./', './index.html', './k.html', './css/app.css', './js/config.js', './js/theme.js', './js/i18n.js', './js/ui.js', './js/api.js', './js/qr.js', './js/jsqr.js', './js/print.js', './js/screens1.js', './js/screens2.js', './js/screens3.js', './js/screens4.js', './js/extras.js', './js/app.js', './js/k.js', './manifest.json', './icons/product.png', './icons/product-maskable.png', './icons/icon-192.png', './icons/apple-touch-icon.png'];
 self.addEventListener('install', function (e) { e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(SHELL); })); });
 self.addEventListener('activate', function (e) { e.waitUntil(caches.keys().then(function (keys) { return Promise.all(keys.filter(function (k) { return k !== CACHE && k !== 'gf-auth'; }).map(function (k) { return caches.delete(k); })); }).then(function () { return self.clients.claim(); })); });

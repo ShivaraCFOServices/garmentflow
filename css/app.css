@@ -250,3 +250,4 @@ table.tbl .r{text-align:right}
   body.haskeys .tabbar,body.haskeys .footbar{left:var(--kl);transform:none;max-width:min(1100px,calc(100vw - var(--kw)))}
 }
 @media print{#keys-panel,#keys-tab{display:none!important}}
+.grid2>*,.grid3>*{min-width:0}.grid2 input[type=date]{min-width:0;width:100%}

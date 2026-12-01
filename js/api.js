@@ -153,3 +153,100 @@ window.API = (function () {
   function procName(code) { if (code === 'shop' || !code) return T('Dukaan'); var p = state.masters && state.masters.procByCode[code]; if (!p) return code; var l = lang(); return (l === 'hi' ? p.name_hi : (l === 'en' ? p.name_en : p.name)) || p.name; }
   return { brand: brand, loadBrand: loadBrand, shopCode: shopCode, state: state, call: call, fast: fast, cmd: cmd, flushQueue: flushQueue, login: login, restore: restore, refreshMe: refreshMe, logout: logout, lastUser: function () { return ls('lastuser') || ''; }, can: can, on: on, isKarigar: isKarigar, lang: lang, setLang: setLang, pushState: pushState, pushOn: pushOn, pushOff: pushOff, term: term, masters: masters, invalidateMasters: invalidateMasters, procName: procName, KEY: KEY, cfg: cfg };
 })();
+
+/* Quick: kisi bhi voucher ke andar se "+ Naya" (party, item, design, khaata). Screen nahi badalti, chhota form upar khulta hai;
+   save hote hi nayi cheez usi khaane mein chun li jaati hai aur voucher mein bhara hua kuch nahi chhedta. */
+var Quick = (function () {
+  var h = UI.h, NEW = '__new__';
+  function key(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9ऀ-ॿ]/g, ''); }
+  function any(list) { return list.some(function (k) { return API.can(k); }); }
+  var RIGHTS = { Customer: ['sale', 'money', 'masters'], Supplier: ['purchase', 'fabric', 'money', 'masters'], Karigar: ['entry', 'fabric', 'money', 'masters'], item: ['purchase', 'fabric', 'masters'], design: ['entry', 'fabric', 'masters'] };
+  function can(kind) { return any(RIGHTS[kind] || []); }
+  function canLedger(expenseOnly) { return API.can('accounts') || (!!expenseOnly && API.can('money')); }
+  /** Chhota form: resolve(made) save par, resolve(null) band karne par. */
+  function form(title, body, save) {
+    return new Promise(function (resolve) {
+      var done = false, s;
+      body.push(UI.btn(T('Bana do'), 'gold', function () { return Promise.resolve(save()).then(function (made) { if (!made) return; done = true; s.close(); resolve(made); }); }));
+      s = UI.sheet(title, h('div', null, body), { onClose: function () { if (!done) resolve(null); } });
+      var first = s.el ? s.el.querySelector('input') : null; if (first) setTimeout(function () { first.focus(); if (first.value) first.select(); }, 80);
+    });
+  }
+  function partyItem(p) { return { id: p.id, title: p.name, name: p.name, sub: [p.city, p.gstin].filter(String).join(' · '), p: p }; }
+  function remember(list, byId, rec) { var m = API.state.masters; if (!m) return; if (m[list] && !m[list].filter(function (x) { return x.id === rec.id; })[0]) m[list].push(rec); if (byId && m[byId]) m[byId][rec.id] = rec; }
+  /** types: 'Customer' | 'Supplier' | 'Karigar' ya inki list (list ho to form mein chunne ko milta hai). */
+  function party(types) {
+    types = Array.isArray(types) ? types : [types || 'Customer'];
+    return function (typed) {
+      var m = API.state.masters || {}, type = types[0], name = UI.input(typed || ''), mob = UI.input('', { type: 'tel', max: 10 }), gstin = UI.input(''), city = UI.input(''), sel = {};
+      var NAMES = { Customer: T('Customer'), Supplier: T('Supplier'), Karigar: API.term ? API.term('Karigar') : T('Karigar') };
+      var gBox = UI.field('GSTIN', gstin, T('GST wala bill banana ho to bhar dein')), kBox = UI.field(T('Kya kaam karta hai'), h('div', { class: 'chips', style: { flexWrap: 'wrap' } }, (m.processes || []).map(function (pr) { var b = h('button', { type: 'button', class: 'chip', onClick: function () { sel[pr.code] = !sel[pr.code]; b.classList.toggle('on', sel[pr.code]); } }, API.procName ? API.procName(pr.code) : pr.name); return b; })));
+      function show() { gBox.style.display = type === 'Karigar' ? 'none' : ''; kBox.style.display = type === 'Karigar' ? '' : 'none'; }
+      show();
+      return form(T('Naya') + ' — ' + (types.length > 1 ? T('party') : NAMES[type]), [
+        types.length > 1 ? UI.field(T('Kaun hai'), UI.seg(types.map(function (t) { return [t, NAMES[t] || t]; }), type, function (v) { type = v; show(); })) : null,
+        UI.field(T('Naam'), name), UI.field(T('Mobile'), mob), gBox, kBox, UI.field(T('Sheher'), city),
+        h('div', { class: 'xs mute mb' }, T('Pata, purana bakaya aur baaki byora baad mein party ke panne se bhar sakte hain.'))
+      ], function () {
+        var n = name.value.trim(); if (!n) throw new Error(T('Naam zaroori hai'));
+        var twin = (m.parties || []).filter(function (x) { return x.type === type && key(x.name) === key(n); })[0];
+        if (twin) throw new Error('"' + twin.name + '" ' + T('pehle se hai. List se chuniye.'));
+        return API.call('quick.party', { type: type, name: n, mobile: mob.value, gstin: gstin.value.trim(), city: city.value, processes: Object.keys(sel).filter(function (k) { return sel[k]; }) }).then(function (p) { remember('parties', 'partyById', p); return partyItem(p); });
+      });
+    };
+  }
+  function item(getUnit) {
+    return function (typed) {
+      var m = API.state.masters || {}, name = UI.input(typed || ''), cat = UI.select([['fabric', T('Fabric (kapda)')], ['accessory', T('Accessory (button, zip, dhaaga...)')]], 'fabric'), unit = UI.select([['m', 'm'], ['kg', 'kg'], ['pcs', 'pcs'], ['thaan', 'thaan']], (getUnit && getUnit()) || 'm'), hsn = UI.input(''), gst = UI.select([['0', '0%'], ['5', '5%'], ['12', '12%'], ['18', '18%'], ['28', '28%']], '5');
+      return form(T('Naya') + ' — ' + T('item'), [UI.field(T('Naam'), name), h('div', { class: 'grid2' }, [UI.field(T('Kism'), cat), UI.field(T('Unit'), unit)]), h('div', { class: 'grid2' }, [UI.field('HSN', hsn), UI.field('GST %', gst)])], function () {
+        var n = name.value.trim(); if (!n) throw new Error(T('Naam zaroori hai'));
+        var twin = (m.items || []).filter(function (x) { return key(x.name) === key(n); })[0];
+        if (twin) throw new Error('"' + twin.name + '" ' + T('pehle se hai. List se chuniye.'));
+        return API.call('quick.item', { name: n, category: cat.value, unit: unit.value, hsn: hsn.value.trim(), gst_rate: Number(gst.value) }).then(function (x) { remember('items', null, x); return { id: x.id, title: x.name, sub: x.category + ' · ' + x.unit, x: x }; });
+      });
+    };
+  }
+  function design(getType) {
+    return function (typed) {
+      var m = API.state.masters || {}, name = UI.input(typed || ''), gts = (m.garment_types || []).map(function (g) { return [g.code, g.name || g.code]; }), gt = UI.select(gts, (getType && getType()) || (gts[0] && gts[0][0]) || ''), price = UI.input('', { type: 'number', ph: '0' });
+      function it(d) { return { id: d.id, title: (d.code ? d.code + ' · ' : '') + d.name, sub: d.garment_type || '', d: d }; }
+      return form(T('Naya') + ' — ' + T('Design'), [UI.field(T('Design ka naam / number'), name), gts.length > 1 ? UI.field(T('Garment type'), gt) : null, UI.field(T('Bechne ka rate (₹, optional)'), price)], function () {
+        var n = name.value.trim(); if (!n) throw new Error(T('Design ka naam / number likhein'));
+        var twin = (m.designs || []).filter(function (x) { return key(x.name) === key(n); })[0];
+        if (twin) throw new Error('"' + twin.name + '" ' + T('pehle se hai. List se chuniye.'));
+        return API.call('quick.design', { name: n, garment_type: gt.value, sale_price: UI.num(price.value) }).then(function (d) { remember('designs', 'designById', d); return it(d); });
+      });
+    };
+  }
+  /** groups: is khaane mein kis group ke khaate chalte hain; list: abhi ke khaate (naya isi mein jud jaata hai). */
+  function ledger(groups, list) {
+    var NAMES = { 'Indirect Expenses': T('Kharcha (daftar / dukaan)'), 'Direct Expenses': T('Kharcha (maal par)'), 'Bank': 'Bank', 'Cash': 'Cash', 'Loans': 'Loan', 'Capital': T('Partner / capital'), 'Other Income': T('Aur aamdani'), 'Other Assets': T('Aur sampatti') };
+    groups = (groups && groups.length ? groups : Object.keys(NAMES)).filter(function (g) { return NAMES[g]; });
+    return function () {
+      var name = UI.input(''), grp = UI.select(groups.map(function (g) { return [g, NAMES[g]]; }), groups[0]);
+      return form(T('Naya khaata'), [UI.field(T('Naam'), name), groups.length > 1 ? UI.field(T('Kis kism ka'), grp) : null, h('div', { class: 'xs mute mb' }, T('Opening balance baad mein Accounts se bhar sakte hain.'))], function () {
+        var n = name.value.trim(); if (!n) throw new Error(T('Naam zaroori hai'));
+        var twin = (list || []).filter(function (x) { return key(x.name) === key(n); })[0]; if (twin) throw new Error('"' + twin.name + '" ' + T('pehle se hai. List se chuniye.'));
+        return API.call('quick.ledger', { name: n, group: grp.value }).then(function (l) { if (list && !list.filter(function (x) { return x.id === l.id; })[0]) list.push(l); var m = API.state.masters; if (m && m.ledgers && !m.ledgers.filter(function (x) { return x.id === l.id; })[0]) m.ledgers.push(l); return l; });
+      });
+    };
+  }
+  /** Seedhe <select> mein aakhri line "+ Naya ..." jodta hai. create() → Promise({id, name}). */
+  function attach(selEl, label, create) {
+    if (!selEl || selEl.__quick) return selEl; selEl.__quick = true;
+    var prev = selEl.value;
+    selEl.appendChild(h('option', { value: NEW }, '+ ' + label));
+    selEl.addEventListener('focus', function () { if (selEl.value !== NEW) prev = selEl.value; });
+    selEl.addEventListener('change', function (e) {
+      if (selEl.value !== NEW) { prev = selEl.value; return; }
+      e.stopImmediatePropagation(); selEl.value = prev;
+      Promise.resolve(create()).then(function (rec) {
+        if (!rec || !rec.id) return;
+        if (!Array.prototype.filter.call(selEl.options, function (o) { return o.value === String(rec.id); })[0]) selEl.insertBefore(h('option', { value: rec.id }, rec.name || rec.title), selEl.options[selEl.options.length - 1]);
+        selEl.value = rec.id; prev = rec.id; selEl.dispatchEvent(new Event('change'));
+      });
+    }, true);
+    return selEl;
+  }
+  return { party: party, item: item, design: design, ledger: ledger, attach: attach, can: can, canLedger: canLedger };
+})();

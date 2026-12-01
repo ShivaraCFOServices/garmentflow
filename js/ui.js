@@ -136,8 +136,8 @@ window.UI = (function () {
         var s = q.value.trim().toLowerCase(); list.innerHTML = '';
         var rows = items.filter(function (it) { return !s || (it.title + ' ' + (it.sub || '')).toLowerCase().indexOf(s) >= 0; }).slice(0, 80);
         rows.forEach(function (it) { list.appendChild(h('div', { class: 'item click', onClick: function () { done = true; sh.close(); resolve(it); } }, [h('div', { class: 'grow' }, [h('div', { class: 't' }, it.title), it.sub ? h('div', { class: 's' }, it.sub) : null]), it.right ? h('div', { class: 'amt' }, it.right) : null])); });
-        if (opts.create && s) list.appendChild(h('div', { class: 'item click', onClick: function () { done = true; sh.close(); resolve({ create: q.value.trim() }); } }, [h('div', { class: 'grow' }, [h('div', { class: 't goldc' }, '+ ' + T('Naya') + ': "' + q.value.trim() + '"')])]));
-        if (!rows.length && !(opts.create && s)) list.appendChild(empty(opts.empty || T('Kuch nahi mila')));
+        if (opts.create) list.insertBefore(h('div', { class: 'item click', style: { background: 'var(--gold-t)' }, onClick: function () { done = true; sh.close(); resolve({ create: q.value.trim() }); } }, [h('div', { class: 'grow' }, [h('div', { class: 't goldc b' }, '+ ' + (s ? T('Naya') + ': "' + q.value.trim() + '"' : T('Naya banao'))), h('div', { class: 's' }, T('Yahin ban jaayega, wapas nahi jaana padega'))])]), list.firstChild);
+        if (!rows.length && !opts.create) list.appendChild(empty(opts.empty || T('Kuch nahi mila')));
       }
       q.addEventListener('input', draw);
       var sh = sheet(title, h('div', null, [h('div', { class: 'search mb' }, [icon('search'), q]), list]), { onClose: function () { if (!done) resolve(null); } });
@@ -148,7 +148,7 @@ window.UI = (function () {
   function pickField(label, placeholder, loadItems, opts) {
     opts = opts || {};
     var cur = opts.value || null, t = h('div', { class: 't' }), s = h('div', { class: 's' });
-    var box = h('div', { class: 'item click', style: { border: '1.5px solid var(--line)', borderRadius: '12px' }, onClick: function () { if (opts.disabled) return; Promise.resolve(loadItems()).then(function (items) { return pick(label, items, opts); }).then(function (it) { if (!it) return; if (it.create && opts.onCreate) { Promise.resolve(opts.onCreate(it.create)).then(function (made) { if (made) set(made); }); return; } set(it); }); } }, [h('div', { class: 'grow' }, [t, s]), icon('down', 18)]);
+    var box = h('div', { class: 'item click', style: { border: '1.5px solid var(--line)', borderRadius: '12px' }, onClick: function () { if (opts.disabled) return; Promise.resolve(loadItems()).then(function (items) { return pick(label, items, opts); }).then(function (it) { if (!it) return; if (it.create !== undefined && opts.onCreate) { Promise.resolve(opts.onCreate(it.create)).then(function (made) { if (made) set(made); }); return; } set(it); }); } }, [h('div', { class: 'grow' }, [t, s]), icon('down', 18)]);
     function set(it) { cur = it; t.textContent = it ? it.title : placeholder; t.style.color = it ? '' : 'var(--mute)'; s.textContent = it && it.sub ? it.sub : ''; s.style.display = it && it.sub ? '' : 'none'; if (opts.onChange) { if (init) { try { opts.onChange(it); } catch (e) { } } else opts.onChange(it); } }
     var init = true; set(cur); init = false;
     var el = field(label, box);
