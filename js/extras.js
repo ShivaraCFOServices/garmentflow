@@ -32,8 +32,20 @@
     eng.rx.lastIndex = 0;
     return s.replace(eng.rx, function (m) { var c = eng.map[m.toLowerCase()]; return c ? shape(m, c) : m; });
   }
+  // Hinglish mein "main" shabd wahi jo bazaar / Tally mein chalte hain (Kharid -> Purchase, Bikri -> Sale, Khaata -> Ledger ...).
+  // List build/hinglish-main-words.tsv se (python3 build/build-mainwords.py). Dukaan ka apna shabd pehle lagta hai, isliye wo jeetta hai.
+  var MAIN = /*MAIN_WORDS*/[["khaata-bahi (accounts)","Accounts"],["munafa-nuksaan (p&l)","Profit & Loss"],["customer se lena","Receivable (Customer)"],["supplier ko dena","Payable (Supplier)"],["munafa-nuksaan","Profit & Loss"],["purana bakaya","Opening Balance"],["khaata-bahi","Accounts"],["lena / dena","Receivable / Payable"],["kul lena","Total Receivable"],["kul dena","Total Payable"],["khaaton","Ledgers"],["kharcha","Expense"],["kharche","Expense"],["nuksaan","Loss"],["aamdani","Income"],["kharid","Purchase"],["khaata","Ledger"],["khaate","Ledger"],["munafa","Profit"],["poonji","Capital"],["bakaya","Outstanding"],["bikri","Sale"],["rakam","Amount"],["wapsi","Return"],["byaaj","Interest"]]/*END_MAIN_WORDS*/, mainRx = null, mainMap = null;
+  function mainWords(s) {
+    if (!s || typeof s !== 'string' || !MAIN.length) return s;
+    try {
+      if (!mainRx) { mainMap = {}; MAIN.forEach(function (p) { mainMap[p[0]] = p[1]; }); mainRx = new RegExp('(?<![\\p{L}\\p{M}\\p{N}])(' + MAIN.map(function (p) { return p[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }).join('|') + ')(?![\\p{L}\\p{M}\\p{N}])', 'giu'); }
+      mainRx.lastIndex = 0;
+      return s.replace(mainRx, function (m) { return mainMap[m.toLowerCase()] || m; });
+    } catch (e) { return s; }
+  }
   var T0 = window.T;
-  window.T = function (s) { return applyWords(T0(s)); };
+  window.T = function (s) { return mainWords(applyWords(T0(s))); };
+  window.MainWords = mainWords;
   window.Words = { apply: applyWords, custom: customWords, refresh: function () { eng.settings = null; } };
 
   Screens.words = function () {

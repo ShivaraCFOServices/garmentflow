@@ -54,6 +54,7 @@ window.Screens = {};
       ].filter(Boolean);
       pg.body.innerHTML = '';
       if (d.licence && d.licence.read_only) pg.body.appendChild(h('div', { class: 'note red mb' }, T('Plan khatam ho gaya hai — abhi sirf dekh sakte hain.')));
+      if (API.on('sahayak') && Screens.sahayak) pg.body.appendChild(h('a', { class: 'sahayak-bar', href: '#/sahayak' }, [h('div', { class: 'ic' }, UI.icon('send', 20)), h('div', { class: 'grow' }, [h('div', { class: 't' }, T('Sahayak')), h('div', { class: 's' }, T('likho, bolo ya photo bhejo — entry taiyaar'))]), UI.icon('chev', 18)]));
       pg.body.appendChild(h('div', { class: 'tiles4' }, tiles.map(function (x) { return h('a', { class: 'st ' + x[2], href: x[3] }, [h('div', { class: 'v' }, String(x[0])), h('div', { class: 'k' }, x[1])]); })));
       pg.body.appendChild(UI.sec(T('Dhyaan do'), d.attention.length ? UI.tag(String(d.attention.length), 'r') : null));
       pg.body.appendChild(d.attention.length ? h('div', { class: 'card pad0 list' }, d.attention.slice(0, 12).map(function (a) { return h('a', { class: 'item click', href: a.link }, [h('div', { class: 'grow' }, [h('div', { class: 't' }, a.title), h('div', { class: 's' }, a.sub)]), UI.tag({ dispute: T('Dispute'), stale: T('Chup'), parchi: T('Parchi'), sample: T('Sample'), overdue: T('Late'), transit: T('Raasta'), rate: T('Rate'), unverified: '?', debit: T('Due') }[a.kind] || a.kind, a.sev >= 3 ? 'r' : (a.sev === 2 ? 'y' : 'k'))]); })) : h('div', { class: 'note green' }, T('Sab theek chal raha hai ✔')));

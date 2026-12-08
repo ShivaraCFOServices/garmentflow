@@ -11,10 +11,12 @@ window.App = (function () {
     reports: function () { return Screens.reports(); }, report: function (p, r) { return Screens.report(p, r); }, jobwork: function (p) { return Screens.jobwork(p); }, accounts: function () { return Screens.accounts(); },
     book: function (p) { return Screens.book(p); }, fin: function (p, r) { return Screens.fin(p, r); }, tally: function () { return Screens.tally(); }, gst: function () { return Screens.gst(); }, settings: function (p) { return Screens.settings(p); },
     users: function () { return Screens.users(); }, words: function () { return Screens.words(); }, series: function () { return Screens.series(); }, partners: function () { return Screens.partners(); }, 'import': function () { return Screens.importData(); }, audit: function () { return Screens.audit(); }, console: function () { return Screens.console(); },
+    sahayak: function () { return Screens.sahayak(); },
+    books: function () { return Screens.books(); },
     mila: function () { setTimeout(function () { Screens.mila(); }, 50); return Screens.home(); },
     k: function (p, r) { var s = r[0] || ''; return s === 'hisaab' ? Screens.kHisaab() : s === 'scan' ? Screens.kScan() : s === 'more' ? Screens.kMore() : s === 'inbox' ? Screens.kInbox() : s === 'parchi' ? Screens.kParchi() : Screens.kHome(); }
   };
-  var MOD = { sales: 'sales', sale: 'sales', salev: 'sales', tally: 'tally', gst: 'gst' };
+  var MOD = { sales: 'sales', sale: 'sales', salev: 'sales', tally: 'tally', gst: 'gst', sahayak: 'sahayak' };
   function parse() {
     var hsh = location.hash.replace(/^#\/?/, '') || 'home', q = {}, qi = hsh.indexOf('?');
     if (qi >= 0) { hsh.slice(qi + 1).split('&').forEach(function (kv) { var p = kv.split('='); if (p[0]) q[decodeURIComponent(p[0])] = decodeURIComponent(p[1] || ''); }); hsh = hsh.slice(0, qi); }

@@ -7,7 +7,7 @@
  */
 window.APP_CONFIG = {
   API_URL: 'https://script.google.com/macros/s/AKfycbyRcYg1r0XSuW2GFdUxebvjn3PUzvovuDncr_yCnVCWRqn6NVpjg_Mt-GqqADm3tQtD/exec',
-  APP_VERSION: '1.2.0',
+  APP_VERSION: '1.3.0',
   PRODUCT_NAME: 'Shivara GarmentFlow',
   PRODUCT_TAGLINE: 'Har Adda Ka Hisaab, Har Piece Par Control',
   PRODUCT_LOGO: 'icons/product.png',
