@@ -13,6 +13,7 @@ window.App = (function () {
     users: function () { return Screens.users(); }, words: function () { return Screens.words(); }, series: function () { return Screens.series(); }, partners: function () { return Screens.partners(); }, 'import': function () { return Screens.importData(); }, audit: function () { return Screens.audit(); }, console: function () { return Screens.console(); },
     sahayak: function () { return Screens.sahayak(); },
     books: function () { return Screens.books(); },
+    items: function (p, r) { return Screens.items(r && r[0]); },
     mila: function () { setTimeout(function () { Screens.mila(); }, 50); return Screens.home(); },
     k: function (p, r) { var s = r[0] || ''; return s === 'hisaab' ? Screens.kHisaab() : s === 'scan' ? Screens.kScan() : s === 'more' ? Screens.kMore() : s === 'inbox' ? Screens.kInbox() : s === 'parchi' ? Screens.kParchi() : Screens.kHome(); }
   };

@@ -160,7 +160,7 @@
     var billNo = UI.input('', { ph: T('Bill number') }), dt = h('input', { type: 'date', value: UI.today() }), paid = UI.input('', { type: 'number', ph: '0' });
     function sum() { var t = 0; lines.forEach(function (l) { var a = UI.num(l.qty.value) * UI.num(l.rate.value); t += a * (1 + (gst ? UI.num(l.gst.value) : 0) / 100); }); tot.textContent = UI.money(Math.round(t)); }
     function addLine() {
-      var l = { item: null, qty: UI.input('', { type: 'number', ph: T('Qty'), onInput: sum }), rate: UI.input('', { type: 'number', ph: T('Rate'), onInput: sum }), shade: UI.input('', { ph: T('Shade / colour') }), gst: UI.input('', { type: 'number', ph: 'GST %', onInput: sum }), unit: UI.select(['m', 'kg', 'pcs', 'thaan'], 'm') };
+      var l = { item: null, qty: UI.input('', { type: 'number', ph: T('Qty'), onInput: sum }), rate: UI.input('', { type: 'number', ph: T('Rate'), onInput: sum }), shade: UI.input('', { ph: T('Shade / colour') }), gst: UI.input('', { type: 'number', ph: 'GST %', onInput: sum }), unit: Quick.unitSelect('m') };
       l.itemF = UI.pickField(T('Kya kharida'), T('Fabric / item chuniye'), function () { return Promise.resolve(m.items.map(function (x) { return { id: x.id, title: x.name, sub: x.category + ' · ' + x.unit, x: x }; })); }, { create: Quick.can('item'), onCreate: Quick.item(function () { return l.unit.value; }), onChange: function (it) { if (it && it.x) { l.unit.value = it.x.unit; l.gst.value = it.x.gst_rate; } } });
       l.el = h('div', { class: 'line' }, [l.itemF, h('div', { class: 'grid3' }, [l.qty, l.unit, l.rate]), h('div', { class: 'grid2' }, [l.shade, gst ? l.gst : h('span')])]);
       lines.push(l); box.appendChild(l.el);

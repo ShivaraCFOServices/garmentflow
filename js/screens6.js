@@ -87,4 +87,58 @@
     if (!API.can('accounts') && !(API.on('gst') && API.can('gst'))) pg.body.appendChild(h('div', { class: 'note' }, T('Ye screen accounts / GST wale login ke liye hai.')));
     return pg.el;
   };
+
+  // ───────── Item aur Unit (Aur ▸ Item / Unit). Entry ke form mein bhi "+ Naya item" / "+ Naya unit" se yahi banta hai. ─────────
+  Screens.items = function (p) {
+    var wantUnit = p === 'unit';
+    var pg = UI.page(wantUnit ? T('Unit') : T('Item'), wantUnit ? T('m, kg, pcs … aur apne unit') : T('kapda aur accessory · naam, unit, HSN, GST'), { back: '#/more' });
+    var listBox = h('div'), unitBox = h('div'), canEdit = API.can('masters'), data = { items: [], units: [] };
+    function load() { return API.call('masters.items', {}).then(function (r) { data = r; var m = API.state.masters; if (m) { m.units = r.units; m.items = r.items.filter(function (x) { return String(x.active) !== 'false'; }); } draw(); }).catch(function (e) { listBox.innerHTML = ''; listBox.appendChild(h('div', { class: 'note red' }, e.message)); }); }
+    function editItem(it) {
+      it = it || {};
+      var name = UI.input(it.name || ''), cat = UI.select([['fabric', T('Fabric (kapda)')], ['accessory', T('Accessory (button, zip, dhaaga...)')]], it.category || 'fabric'), unit = Quick.unitSelect(it.unit || 'm'), hsn = UI.input(it.hsn || ''), gst = UI.input(it.gst_rate === undefined || it.gst_rate === '' ? '' : String(it.gst_rate), { type: 'number', ph: '5' });
+      var act = UI.select([['true', T('Chalu')], ['false', T('Band (list mein nahi dikhega)')]], String(it.active) === 'false' ? 'false' : 'true');
+      var s = UI.sheet(it.id ? T('Item badlo') : T('Naya item'), h('div', null, [
+        UI.field(T('Naam'), name), h('div', { class: 'grid2' }, [UI.field(T('Kism'), cat), UI.field(T('Unit'), unit)]), h('div', { class: 'grid2' }, [UI.field('HSN', hsn), UI.field('GST %', gst)]),
+        it.id ? UI.field(T('Haalat'), act) : null,
+        it.id ? h('div', { class: 'xs mute mb' }, T('Naam ya unit badalne se purane bill nahi badalte: un par jo likha tha wahi rehta hai.')) : null,
+        UI.btn(T('Save'), 'gold', function () {
+          var n = name.value.trim(); if (!n) throw new Error(T('Naam zaroori hai'));
+          var twin = data.items.filter(function (x) { return x.id !== it.id && String(x.name).toLowerCase().replace(/\s+/g, '') === n.toLowerCase().replace(/\s+/g, ''); })[0];
+          if (twin) throw new Error('"' + twin.name + '" ' + T('pehle se hai.'));
+          return API.call('masters.saveItem', { id: it.id || '', name: n, category: cat.value, unit: unit.value, hsn: hsn.value.trim(), gst_rate: gst.value === '' ? 0 : Number(gst.value), active: it.id ? act.value === 'true' : true }).then(function () { s.close(); UI.toast(T('Save ho gaya') + ' ✔', 'ok'); return load(); });
+        })
+      ]));
+    }
+    function addUnit() { Quick.unit()().then(function (u) { if (u) { UI.toast('"' + u.name + '" ' + T('unit ban gaya') + ' ✔', 'ok'); load(); } }); }
+    function draw() {
+      listBox.innerHTML = ''; unitBox.innerHTML = '';
+      var BASE = { m: 1, kg: 1, pcs: 1, thaan: 1 }, usedBy = {};
+      data.items.forEach(function (x) { var k = String(x.unit || '').toLowerCase(); usedBy[k] = (usedBy[k] || 0) + 1; });
+      unitBox.appendChild(h('div', { class: 'card' }, [
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '8px' } }, data.units.map(function (u) {
+          var k = String(u).toLowerCase(), n = usedBy[k] || 0, mine = !BASE[k];
+          return h('span', { class: 'pill', style: { display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '7px 12px', border: '1px solid var(--line)', borderRadius: '20px', fontWeight: '600' } }, [u, n ? h('span', { class: 'xs mute' }, '· ' + n) : null,
+            (mine && !n && canEdit) ? h('button', { 'aria-label': 'Remove', style: { background: 'none', border: 'none', color: 'var(--red,#c0392b)', fontSize: '16px', padding: '0 2px' }, onClick: function () { UI.confirm('"' + u + '" ' + T('unit hata dein?'), T('Hatao')).then(function (ok) { if (ok) API.call('masters.saveUnit', { name: u, remove: true }).then(load).catch(function (e) { UI.toast(e.message, 'err', 7000); }); }); } }, '×') : null]);
+        })),
+        h('div', { class: 'xs mute mt' }, T('Ank = kitne item mein laga hai. m, kg, pcs, thaan pehle se bane hain. Apna unit tabhi hatta hai jab kisi item mein na laga ho.')),
+        h('div', { class: 'mt' }, UI.btn('+ ' + T('Naya unit'), 'ghost', addUnit))
+      ]));
+      if (wantUnit) return;
+      if (canEdit) listBox.appendChild(h('div', { class: 'mb' }, UI.btn('+ ' + T('Naya item'), 'gold', function () { editItem(null); })));
+      if (!data.items.length) { listBox.appendChild(h('div', { class: 'note' }, T('Abhi koi item nahi hai. Kharid ka bill banate waqt bhi "+ Naya item" se ban jaata hai.'))); return; }
+      var rows = data.items.slice().sort(function (a, b) { return (String(a.active) === 'false') - (String(b.active) === 'false') || String(a.name).localeCompare(String(b.name)); });
+      listBox.appendChild(h('div', { class: 'card pad0 list' }, rows.map(function (x) {
+        var off = String(x.active) === 'false';
+        return h('div', { class: 'item' + (canEdit ? ' click' : ''), style: off ? { opacity: '.5' } : null, onClick: canEdit ? function () { editItem(x); } : null }, [
+          h('div', { class: 'grow' }, [h('div', { class: 't' }, x.name + (off ? ' · ' + T('band') : '')), h('div', { class: 's' }, (x.category === 'accessory' ? T('Accessory') : T('Fabric')) + ' · ' + (x.unit || 'm') + (x.hsn ? ' · HSN ' + x.hsn : '') + (Number(x.gst_rate) ? ' · GST ' + x.gst_rate + '%' : ''))]),
+          canEdit ? UI.icon('edit', 18) : null]);
+      })));
+    }
+    if (!wantUnit) { pg.body.appendChild(listBox); pg.body.appendChild(UI.sec(T('Unit'))); }
+    pg.body.appendChild(unitBox);
+    listBox.appendChild(UI.spinner());
+    (API.masters ? API.masters() : Promise.resolve()).then(load, load);
+    return pg.el;
+  };
 })();

@@ -84,7 +84,7 @@ var Logger = { log: function (m) { console.log('[Logger]', m); } };
 var PRODUCT = {
   name: 'Shivara GarmentFlow',
   tagline: 'Har Adda Ka Hisaab, Har Piece Par Control',
-  version: '1.5.3',
+  version: '1.6.0',
   theme: { primary: '#D4A017', dark: '#14213D', accent: '#1B9AAA', mode: 'light' }
 };
 var SHOP = 'SHOP'; // holder id of the shop / godown itself
@@ -1076,6 +1076,7 @@ var Masters = (function () {
     if (!isK) {
       out.rates = Db.all('RateCards').filter(act_).map(strip_);
       out.items = Db.all('Items').filter(act_).map(strip_);
+      out.units = units();
       out.ledgers = Db.all('Ledgers').filter(act_).map(strip_);
       out.templates = Templates.list();
     }
@@ -1172,7 +1173,7 @@ var Masters = (function () {
   }
   function saveItem(ctx, p, strict) {
     var name = str_(p.name); if (!name) throw apiError_('Item ka naam');
-    var rec = { name: name, category: p.category || 'fabric', unit: p.unit || 'm', hsn: str_(p.hsn), gst_rate: num_(p.gst_rate), active: p.active !== false && String(p.active) !== 'false' };
+    var rec = { name: name, category: p.category || 'fabric', unit: unitClean_(p.unit) || 'm', hsn: str_(p.hsn), gst_rate: num_(p.gst_rate), active: p.active !== false && String(p.active) !== 'false' };
     if (p.id) { Db.update('Items', p.id, rec); rec.id = p.id; return rec; }
     var ex = Db.all('Items').filter(function (x) { return key_(x.name) === key_(name); })[0];
     if (ex && strict) throw apiError_('Item "' + ex.name + '" pehle se hai');
@@ -1201,6 +1202,38 @@ var Masters = (function () {
     var mob = str_(p.mobile).replace(/\D/g, '').slice(-10), gst = str_(p.gstin).toUpperCase(), k = key_(name);
     return saveParty(ctx, { type: type, kind: p.kind, name: name, mobile: mob, gstin: gst, state_code: p.state_code, address: p.address, city: p.city, processes: p.processes }, true);
   }
+  // ----- Unit: m / kg / pcs / thaan pehle se; dukaan apne unit jod sakti hai (dozen, roll, gaz ...). Koi naya tab nahi: Settings ki ek line. -----
+  var BASE_UNITS = ['m', 'kg', 'pcs', 'thaan'];
+  function unitClean_(u) { return String(u === undefined || u === null ? '' : u).replace(/[^A-Za-z0-9\u0900-\u097F. ]/g, '').replace(/\s+/g, ' ').trim().slice(0, 12); }
+  function unitsCustom_() { var a = parseJson_(Db.setting('units_json', ''), []); return Array.isArray(a) ? a.map(unitClean_).filter(Boolean) : []; }
+  /** Saare unit: pehle se bane + dukaan ke jode hue + jo kisi item / garment ki kism mein likhe ja chuke hain. */
+  function units() {
+    var seen = {}, out = [];
+    var add = function (u) { u = unitClean_(u); var k = u.toLowerCase(); if (u && !seen[k]) { seen[k] = 1; out.push(u); } };
+    BASE_UNITS.forEach(add); unitsCustom_().forEach(add);
+    Db.all('Items').forEach(function (i) { add(i.unit); }); Db.all('GarmentTypes').forEach(function (g) { add(g.fabric_unit); });
+    return out;
+  }
+  /** { name } → naya unit. { name, remove:true } → apna joda hua unit hatao (jab tak kisi item mein laga na ho). Lautata hai { name, units }. */
+  function saveUnit(ctx, p) {
+    p = p || {}; anyPerm_(ctx, ['purchase', 'fabric', 'masters'], 'Unit banane ka haq is login ko nahi hai');
+    var name = unitClean_(p.name), k = name.toLowerCase(), mine = unitsCustom_();
+    if (!name) throw apiError_('Unit ka naam likhein (jaise dozen, roll, gaz)');
+    if (p.remove) {
+      if (BASE_UNITS.indexOf(k) >= 0) throw apiError_('"' + name + '" pehle se bana hua unit hai, ye nahi hatta');
+      var used = Db.all('Items').filter(function (i) { return String(i.unit).toLowerCase() === k; }).length + Db.all('GarmentTypes').filter(function (g) { return String(g.fabric_unit).toLowerCase() === k; }).length;
+      if (used) throw apiError_('"' + name + '" ' + used + ' jagah laga hua hai. Pehle un item mein unit badlein');
+      Db.setSetting('units_json', JSON.stringify(mine.filter(function (u) { return u.toLowerCase() !== k; })));
+      return { name: name, removed: true, units: units() };
+    }
+    var have = units().filter(function (u) { return u.toLowerCase() === k; })[0];
+    if (have) return { name: have, units: units() };                          // pehle se hai: wahi lauta do (do baar nahi banta)
+    if (mine.length >= 60) throw apiError_('60 se zyada unit nahi ban sakte');
+    mine.push(name); Db.setSetting('units_json', JSON.stringify(mine));
+    return { name: name, units: units() };
+  }
+  /** Item ki screen: band kiye hue item bhi (taaki wapas chalu kar sakein). */
+  function itemsAll(ctx) { return { items: Db.all('Items').map(strip_), units: units() }; }
   function quickItem(ctx, p) {
     p = p || {}; anyPerm_(ctx, ['purchase', 'fabric', 'masters'], 'Naya item kharid ke haq wala login bana sakta hai');
     return saveItem(ctx, { name: p.name, category: p.category, unit: p.unit, hsn: p.hsn, gst_rate: p.gst_rate }, true);
@@ -1210,7 +1243,7 @@ var Masters = (function () {
     var k = key_(p.name); if (!k) throw apiError_('Design ka naam / number likhein');
     return saveDesign(ctx, { name: p.name, garment_type: p.garment_type, sale_price: p.sale_price });
   }
-  return { designByName: designByName, quickParty: quickParty, quickItem: quickItem, quickDesign: quickDesign, all: all, saveParty: saveParty, saveDesign: saveDesign, saveProcess: saveProcess, saveGarmentType: saveGarmentType, saveRate: saveRate, rateFor: rateFor, saveItem: saveItem, deactivate: deactivate, party: party, PARTY_TYPES: PARTY_TYPES };
+  return { designByName: designByName, quickParty: quickParty, quickItem: quickItem, saveUnit: saveUnit, units: units, itemsAll: itemsAll, quickDesign: quickDesign, all: all, saveParty: saveParty, saveDesign: saveDesign, saveProcess: saveProcess, saveGarmentType: saveGarmentType, saveRate: saveRate, rateFor: rateFor, saveItem: saveItem, deactivate: deactivate, party: party, PARTY_TYPES: PARTY_TYPES };
 })();
 
 
@@ -6519,6 +6552,8 @@ var ROUTES = {
   'masters.saveItem': { perm: 'masters', w: 1, fn: function (ctx, d) { return Masters.saveItem(ctx, d, !d.id); } },
   'quick.party': { w: 1, fn: function (ctx, d) { return Masters.quickParty(ctx, d); } },
   'quick.item': { w: 1, fn: function (ctx, d) { return Masters.quickItem(ctx, d); } },
+  'masters.saveUnit': { w: 1, fn: function (ctx, d) { return Masters.saveUnit(ctx, d); } },
+  'masters.items': { fn: function (ctx) { if (!(Auth.can(ctx.user, 'masters') || Auth.can(ctx.user, 'purchase') || Auth.can(ctx.user, 'fabric'))) throw apiError_('Ye screen is login ke liye nahi hai', 403); return Masters.itemsAll(ctx); } },
   'quick.design': { w: 1, fn: function (ctx, d) { return Masters.quickDesign(ctx, d); } },
   'quick.ledger': { w: 1, fn: function (ctx, d) { return Accounts.quickLedger(ctx, d); } },
   'masters.deactivate': { perm: 'delete', w: 1, fn: function (ctx, d) { return Masters.deactivate(ctx, d); } },

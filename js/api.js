@@ -208,7 +208,7 @@ var Quick = (function () {
   }
   function item(getUnit) {
     return function (typed) {
-      var m = API.state.masters || {}, name = UI.input(typed || ''), cat = UI.select([['fabric', T('Fabric (kapda)')], ['accessory', T('Accessory (button, zip, dhaaga...)')]], 'fabric'), unit = UI.select([['m', 'm'], ['kg', 'kg'], ['pcs', 'pcs'], ['thaan', 'thaan']], (getUnit && getUnit()) || 'm'), hsn = UI.input(''), gst = UI.select([['0', '0%'], ['5', '5%'], ['12', '12%'], ['18', '18%'], ['28', '28%']], '5');
+      var m = API.state.masters || {}, name = UI.input(typed || ''), cat = UI.select([['fabric', T('Fabric (kapda)')], ['accessory', T('Accessory (button, zip, dhaaga...)')]], 'fabric'), unit = unitSelect((getUnit && getUnit()) || 'm'), hsn = UI.input(''), gst = UI.select([['0', '0%'], ['5', '5%'], ['12', '12%'], ['18', '18%'], ['28', '28%']], '5');
       return form(T('Naya') + ' — ' + T('item'), [UI.field(T('Naam'), name), h('div', { class: 'grid2' }, [UI.field(T('Kism'), cat), UI.field(T('Unit'), unit)]), h('div', { class: 'grid2' }, [UI.field('HSN', hsn), UI.field('GST %', gst)])], function () {
         var n = name.value.trim(); if (!n) throw new Error(T('Naam zaroori hai'));
         var twin = (m.items || []).filter(function (x) { return key(x.name) === key(n); })[0];
@@ -242,6 +242,24 @@ var Quick = (function () {
       });
     };
   }
+  /** Unit ki list: server se (pehle se bane + dukaan ke apne). */
+  function units() { var m = API.state.masters || {}; return (m.units && m.units.length) ? m.units.slice() : ['m', 'kg', 'pcs', 'thaan']; }
+  /** Naya unit banane ka chhota form → Promise({ id, name }). */
+  function unit() {
+    return function () {
+      var name = UI.input('', { ph: T('jaise dozen, roll, gaz, box') });
+      return form(T('Naya') + ' — ' + T('unit'), [UI.field(T('Unit ka naam'), name), h('div', { class: 'xs mute mb' }, T('Ek baar bana, phir har jagah list mein milega.'))], function () {
+        var n = name.value.trim(); if (!n) throw new Error(T('Unit ka naam likhein'));
+        return API.call('masters.saveUnit', { name: n }).then(function (r) { var m = API.state.masters; if (m) m.units = r.units; return { id: r.name, name: r.name }; });
+      });
+    };
+  }
+  /** Unit ka <select>: saare unit + aakhri line "+ Naya unit". value list mein na ho to bhi dikhta hai (purana data). */
+  function unitSelect(value) {
+    var list = units(); if (value && list.map(function (u) { return String(u).toLowerCase(); }).indexOf(String(value).toLowerCase()) < 0) list.push(value);
+    var sel = UI.select(list.map(function (u) { return [u, u]; }), value || list[0]);
+    return attach(sel, T('Naya unit'), unit());
+  }
   /** Seedhe <select> mein aakhri line "+ Naya ..." jodta hai. create() → Promise({id, name}). */
   function attach(selEl, label, create) {
     if (!selEl || selEl.__quick) return selEl; selEl.__quick = true;
@@ -259,5 +277,5 @@ var Quick = (function () {
     }, true);
     return selEl;
   }
-  return { party: party, item: item, design: design, ledger: ledger, attach: attach, can: can, canLedger: canLedger };
+  return { party: party, item: item, design: design, ledger: ledger, attach: attach, can: can, canLedger: canLedger, unit: unit, units: units, unitSelect: unitSelect };
 })();
