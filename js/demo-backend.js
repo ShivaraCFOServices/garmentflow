@@ -84,7 +84,7 @@ var Logger = { log: function (m) { console.log('[Logger]', m); } };
 var PRODUCT = {
   name: 'Shivara GarmentFlow',
   tagline: 'Har Adda Ka Hisaab, Har Piece Par Control',
-  version: '1.6.0',
+  version: '1.7.0',
   theme: { primary: '#D4A017', dark: '#14213D', accent: '#1B9AAA', mode: 'light' }
 };
 var SHOP = 'SHOP'; // holder id of the shop / godown itself
@@ -2829,7 +2829,7 @@ var Telegram = (function () {
     if (!out.ok) throw new Error('Telegram ' + method + ': ' + (out.description || res.getResponseCode()));
     return out.result;
   }
-  function kb_(buttons) { return { inline_keyboard: (buttons || []).map(function (row) { return row.map(function (b) { return { text: b.text, callback_data: String(b.data).slice(0, 64) }; }); }) }; }
+  function kb_(buttons) { return { inline_keyboard: (buttons || []).map(function (row) { return row.filter(function (b) { return b.data; }).map(function (b) { return { text: b.text, callback_data: String(b.data).slice(0, 64) }; }); }).filter(function (row) { return row.length; }) }; }   // 'go' wale button (app ki screen) Telegram par nahi
   function send(chatId, text, buttons, menuLang) {
     var p = { chat_id: chatId, text: Words.apply(text) };          // dukaan ke apne shabd (Adda → Lot ...)
     if (p.text.length > 4000) p.text = p.text.slice(0, 3990) + '\n…';   // Telegram ki seema 4096 akshar
@@ -2926,7 +2926,7 @@ var Telegram = (function () {
   var STAFF_KEYS = { 'aaj ka haal': 'aaj ka haal', 'आज का हाल': 'aaj ka haal', 'today': 'aaj ka haal', 'raaste mein': 'raaste mein kya hai', 'रास्ते में': 'raaste mein kya hai', 'in transit': 'raaste mein kya hai', 'late maal': 'kaun late hai', 'लेट माल': 'kaun late hai', 'late goods': 'kaun late hai', 'lena dena': 'lena dena', 'लेना देना': 'lena dena', 'outstanding': 'lena dena', 'faisla baaki': 'faisla baaki', 'फ़ैसला बाक़ी': 'faisla baaki', 'pending decisions': 'faisla baaki', 'madad': 'madad', 'मदद': 'madad', 'help': 'madad', '/help': 'madad', '/start': 'madad' };
   function staffSend_(ctx, out) {
     var p = { chat_id: ctx.chat, text: Words.apply(String(out.text || '…')).slice(0, 3900) };
-    if (out.buttons && out.buttons.length) p.reply_markup = kb_(out.buttons);
+    var ik = kb_(out.buttons); if (ik.inline_keyboard.length) p.reply_markup = ik;
     else p.reply_markup = { keyboard: staffMenu_(ctx.lang), resize_keyboard: true, is_persistent: true };
     api_('sendMessage', p);
     if (out.file && out.file.text) { try { UrlFetchApp.fetch('https://api.telegram.org/bot' + token_() + '/sendDocument', { method: 'post', payload: { chat_id: String(ctx.chat), document: Utilities.newBlob(out.file.text, out.file.mime || 'text/plain', out.file.name || 'file.txt') }, muteHttpExceptions: true }); } catch (eF) { console.error('tg file: ' + eF); } }
@@ -4218,6 +4218,329 @@ var Sahayak = (function () {
 })();
 
 
+// ===== Guide.gs =====
+/**
+ * Guide — Sahayak (app + Telegram) mein "kaise karein / kahan milega" ka seedha jawab, aur jo kaam pehle sirf screen se hote the wo chat se (v1.7.0).
+ *   how-to   : "how to create a unit" · "unit kaise banaye" · "sale bill kaise cancel kare" · "tally export kahan milega"
+ *              → kahan dabana hai, kadam, computer ki key, aur yahin chat mein kya likhna hai. Koi Sheet nahi padhi jaati (sirf likha hua jawab).
+ *   kaam     : "naya unit dozen" · "unit hatao dozen" · "naya item Cotton 60 fabric m 5%" · "naya design K-301 kurti 450"
+ *              "naya user Sunil munim" · "user hatao sunil" · "chup ke din 4" · "naam pe 12%" · "overhead 8%"
+ *   report   : "fabric average" · "karigar scorecard" · "costing" · "wip" · "munafa" / "p&l" · "balance sheet"
+ * Har kaam app ke usi ROUTE se hota hai (wahi haq, wahi suvidha ki shart, wahi niyam). Pehle khaaka, phir Save.
+ * Kaam.handle isse pehle poochta hai; ye null lautaye to baaki Sahayak chalta hai.
+ */
+var Guide = (function () {
+  // ───────── sawaal pehchaanna ─────────
+  var STRONG = / (kaise|kese|kaisey|kaisay|kaise|kesy|how|howto|tarika|tareeka|tarike|tareeke|tarikaa|steps|step by step|sikhao|sikha do|sikhado|samjhao|samjha do|samjhado|guide|process kya hai|kya karna hota hai|kya karna padega|kya karu|kya karun|option|options|कैसे|तरीका|समझाओ|सिखाओ) /;
+  var WEAK = / (kahan milega|kaha milega|kahan milegi|kaha milegi|kidhar milega|kidhar hai|kahan milta|kaha milta|kis jagah|where|kahan hota hai|kaha hota hai|kahan se hoga|kaha se hoga|kahan karu|kaha karu|kahan karna|kaha karna|kya hota hai|what is|matlab|कहाँ मिलेगा|कहां मिलेगा) /;
+
+  /** Har topic: k = pehchaan (Memory.norm ke baad ' … ' ke beech), t = sheershak, w = kahan, s = kadam, key = computer ki key, say = chat mein, go = app ki screen. Khaas pehle, aam baad mein. */
+  var TOPICS = [
+    { k: / (user|staff|login|munim|manager|accountant|employee) .*(delete|hata|hatao|hatana|hataye|hatane|remove|nikal|nikalo|band) | (delete|hata|hatao|hatana|remove|nikal|nikalo) .*(user|staff|login|munim|manager|accountant) /, t: 'User delete karna',
+      w: 'Aur ▸ Users (staff login) ▸ user kholo ▸ User delete karo', s: ['Login turant band ho jaata hai, wo dobara andar nahi aa sakta.', 'Usne jo entry ki thi un par uska naam rehta hai, hisaab nahi badalta.', 'Wahi username dobara kisi ko nahi milta.'], say: 'user hatao sunil', go: '#/users' },
+    { k: / (password|pasword|passward|paswrd|passcode) /, t: 'Password badalna',
+      w: 'Aur ▸ Password badlo', s: ['Purana password, naya password, phir Save.', 'Staff ka password: Aur ▸ Users ▸ user kholo ▸ naya password ▸ Save.', 'Karigar ka PIN: Karigar ▸ naam ▸ Setting ▸ Karigar app login.'], note: 'Password chat mein nahi likhte, isliye ye kaam screen se hi hota hai.', go: '#/password' },
+    { k: / (karigar app|karigar ka login|karigar login|karigar ka app|pin) /, t: 'Karigar ka app login (mobile + PIN)',
+      w: 'Karigar ▸ naam ▸ Setting ▸ Karigar app login (mobile + PIN)', s: ['4 ank ka PIN rakho, Save.', 'Karigar wahi link khole, mobile + PIN se login kare.', 'Use sirf apna maal aur apna hisaab dikhta hai.'], go: '#/karigar' },
+    { k: / telegram /, t: 'Telegram jodna',
+      w: 'Apna: Aur ▸ Mera Telegram jodo. Karigar ka: Karigar ▸ naam ▸ Setting ▸ Telegram se jodo', s: ['Link kholo (ya karigar ko WhatsApp karo), Telegram mein Start dabao.', 'Ab jo yahan likhte ho wahi Telegram par bhi likh sakte ho: entry, sawal, photo, voice note.'], go: '#/more' },
+    { k: / (notification|notifikation|notifications|alert|ghanti) /, t: 'Phone par notification',
+      w: 'Aur ▸ Phone par notification chalu karein ▸ Allow', s: ['Maal mila, kami, parchi, taiyaar maal: sab ki ghanti phone par aati hai.'], go: '#/more' },
+    { k: / (install|icon|home screen|homescreen|desktop icon|app download|download app|shortcut icon) /, t: 'App ka icon banana',
+      w: 'Aur ▸ App install karein', s: ['Android / computer: button dabao, Install.', 'iPhone: Safari ▸ Share ▸ Add to Home Screen.'], go: '#/more' },
+    { k: / (bhasha|language|hindi mein|english mein|hinglish) /, t: 'Bhasha badalna',
+      w: 'Aur ▸ Bhasha', s: ['Hinglish, Hindi ya English chuno. Har user ki apni bhasha.', 'Naye user ki bhasha: Settings ▸ Niyam.'], go: '#/more' },
+    { k: / (shortcut|shortcuts|short key|keyboard|f1|hotkey|keys) /, t: 'Shortcut keys (computer)',
+      w: 'Kisi bhi screen par F1', s: ['F8 Sale ka bill · F9 Purchase · F5 Payment · F6 Receipt · F4 Contra · F7 Journal / Expense', 'Alt+H Home · Alt+L Adde · Alt+K Karigar · Alt+B Fabric · Alt+S Stock · Alt+R Reports · Alt+M Aur', 'Ctrl+A / Ctrl+S Save · Esc peeche · Alt+C Naya banao · Ctrl+P Print · F2 Tareekh · / Khojo'] },
+
+    { k: / (series|numbering|prefix|suffix|bill number|bill no|bill ka number|bill ke number|invoice number|invoice ka number|number ki series|number series|numbering) /, t: 'Bill number ki series', w: 'Aur ▸ Number ki series', s: ['Prefix (INV/26-27/), suffix, ank, shuru ka number. 1 April ko naya saal.'], go: '#/series' },
+    { k: / (import|opening|opening stock|opening balance|purana data|purana maal|excel se|pehle ka maal|purana bakaya|purana udhaar) /, t: 'Purana data / opening chadhana', w: 'Aur ▸ Purana data chadhao (import)', s: ['Excel se copy-paste: karigar, design, opening fabric, bahar pada maal, udhaar.'], go: '#/import' },
+    { k: / (apne shabd|shabd|words|word|terms|adda ko lot|naam badal) /, t: 'Apne shabd', w: 'Aur ▸ Apne shabd', s: ['"Adda" ko "Lot", "Karigar" ko "Thekedaar"… poora software aur sandesh usi shabd mein.'], go: '#/words' },
+    { k: / (bank statement|bank milaan|bank milan|bank reco|reconcil|reconciliation|reco) /, t: 'Bank statement milaan', w: 'Aur ▸ Bank / GST milaan ▸ statement CSV', s: ['Mili hui line par ✔. Nayi line par expense / party / cash chuno, Apply.', 'Telegram par statement ki CSV bhejo to saar aata hai.'], go: '#/books' },
+    { k: / (gstr|gstr1|gstr 1|2b|itc|gst return|gst file|gst) /, t: 'GST: GSTR-1 file, 2B milaan', w: 'Aur ▸ Bank / GST milaan', s: ['GSTR-1: mahina chuno ▸ JSON file.', '2B: portal ki JSON daalo, milaan dikhta hai.', 'Pehli baar apne CA ko dikha do.'], say: 'gstr1 november', go: '#/books' },
+    { k: / unit /, t: 'Naya unit (dozen, roll, gaz…)',
+      w: 'Aur ▸ Unit ▸ + Naya unit', s: ['Unit ka naam likho (jaise dozen), Save.', 'Entry karte waqt bhi: unit ki list mein sabse neeche + Naya unit.', 'm, kg, pcs, thaan pehle se bane hain. Apna unit tabhi hatta hai jab kisi item mein na laga ho.'], say: 'naya unit dozen  ·  unit hatao dozen', go: '#/items/unit' },
+    { k: / (item|items|aitem|accessory|accessories|samaan|saman) /, t: 'Naya item (kapda / accessory)',
+      w: 'Aur ▸ Item (kapda / accessory) ▸ + Naya item', s: ['Naam, kism (fabric / accessory), unit, HSN, GST %, Save.', 'Purchase ke form mein item ki list mein + Naya se bhi wahin ban jaata hai.', 'Purana item kholo to naam / unit badlo ya band karo. Purane bill nahi badalte.'], say: 'naya item Cotton 60 fabric m 5%  ·  naya accessory Zip pcs 12%', go: '#/items' },
+    { k: / (design|designs|dizain|dizayn|style|model|article) /, t: 'Naya design',
+      w: 'Aur ▸ Design ▸ + Naya', s: ['Photo, naam / number, garment type, sale price, standard fabric average, Save.', 'Cutting ya bill ke form mein design ki list mein + Naya se bhi.'], say: 'naya design K-301 kurti 450', go: '#/designs' },
+    { k: / (customer|customers|grahak|supplier|suppliers|party|parti|parties|vendor|transporter) /, t: 'Naya customer / supplier',
+      w: 'Aur ▸ Supplier / Customer ▸ + Naya', s: ['Naam, mobile, GSTIN (state apne aap), pata, Save.', 'Bill ya purchase ke form mein list ke + Naya se bhi.', 'Wahi naam, mobile ya GSTIN pehle se ho to software bata deta hai, do baar nahi banta.'], say: 'naya customer Sharma Fashion 9811100022  ·  naya supplier Mahavir Textiles', go: '#/parties' },
+    { k: / (user|users|staff|login|munim|manager|accountant|employee) /, t: 'Naya user (staff login)',
+      w: 'Aur ▸ Users (staff login) ▸ + Naya user', s: ['Naam, username, password, role (Maalik, Manager, Munim, Accountant), Save.', 'Har aadmi ka apna login rakho, password share mat karo.'], say: 'naya user Sunil munim', go: '#/users' },
+
+    { k: / (rate|rates|majdoori|mazdoori|silai rate|labour) /, t: 'Karigar / kaam ka rate',
+      w: 'Aam rate: Aur ▸ Settings ▸ Process / rate. Karigar ya design ka: Karigar ▸ naam ▸ Setting. Sirf ek adda ka: Bheja mein rate', s: ['Software sabse khaas rate uthata hai: adda ka, phir karigar / design ka, phir aam.', 'Rate khaali ho to majdoori ₹0 lagti hai, isliye pehle rate bharo.'], say: 'salim ka silai rate 48 kar do', go: '#/settings?tab=proc' },
+    { k: / (salary|payment|pay|paisa de|paise de|paise dene|paisa dena|bhugtan|advance) /, t: 'Payment dena (karigar / supplier)',
+      w: 'Karigar ▸ naam ▸ Payment do (ya + ▸ Payment)', key: 'F5', s: ['Upar baaki amount dikhta hai. Amount, cash ya bank, Save.', 'Hisaab print ya WhatsApp karigar ko.'], say: 'anwar ko 3000 diye cash', go: '#/karigar' },
+    { k: / (receipt|vasooli|wasooli|paisa aaya|paise aaye|payment aaya|payment mila|paisa mila|paise mile) /, t: 'Receipt (customer se paisa aaya)',
+      w: 'Aur ▸ Payment / receipt', key: 'F6', s: ['Customer, amount, cash ya bank, Save. Udhaar apne aap ghatta hai.'], say: 'gupta se 5000 aaye', go: '#/payments' },
+    { k: / (har mahine|monthly|recurring|har month) /, t: 'Har mahine wale expense ki yaad',
+      w: 'Sahayak / Telegram', s: ['Us tareekh ke baad subah ke sandesh mein yaad aata hai jab tak chadh na jaaye.', 'List: "har mahine wale kharche". Hatana: "har mahine kiraya band".'], say: 'har mahine kiraya 15000 5 tarikh' },
+    { k: / (expense|expenses|kharcha|kharche|kharch|chai|kiraya|bijli) /, t: 'Expense chadhana',
+      w: 'Aur ▸ Accounts ▸ + Expense', key: 'F7', s: ['Khaata (kiraya, bijli…), amount, cash ya bank, Save.', 'Naya khaata list ke + Naya se.'], say: 'chai nashta 150  ·  bijli bill 3400 bank se', go: '#/accounts' },
+    { k: / (contra|cash bank|bank mein jama|bank me jama|deposit|withdraw|bank se nikal|atm) /, t: 'Cash ↔ bank',
+      w: 'Aur ▸ Accounts ▸ Journal / contra', key: 'F4', s: ['Kahan se, kahan, amount, Save.'], say: 'bank mein 20000 jama  ·  bank se 5000 nikale', go: '#/accounts' },
+    { k: / (journal|jv) /, t: 'Journal entry', w: 'Aur ▸ Accounts ▸ Journal / contra', key: 'F7', s: ['Dr aur Cr khaate, amount, narration, Save. Dono taraf barabar hon tabhi Save hota hai.'], go: '#/accounts' },
+    { k: / (lena dena|receivable|payable|udhaar|udhar|outstanding|bakaya|baaki paisa) /, t: 'Kisko kitna dena, kisse kitna lena',
+      w: 'Aur ▸ Receivable / Payable', s: ['Customer ka udhaar aur supplier / karigar ka dena, ek page par. Naam dabao to poora khaata.'], say: 'lena dena', go: '#/outstanding' },
+    { k: / (hisaab|hisab|statement|ledger|khata|khaata) /, t: 'Hisaab / statement dekhna',
+      w: 'Karigar: Karigar ▸ naam ▸ Hisaab. Party: Aur ▸ Receivable / Payable ▸ naam', s: ['Tareekh-wise har kaam aur har payment. Print ya WhatsApp.'], say: 'salim ka hisaab', go: '#/karigar' },
+    { k: / (job work|jobwork|job-work) /, t: 'Job-work (kaam ka hisaab)', w: 'Aur ▸ Job-work (kaam ka hisaab)', s: ['Har Mila par bani majdoori ki line. Yahin galat rate theek hota hai.'], go: '#/jobwork' },
+
+    { k: / (purchase|kharid|khareed|kharida|fabric aaya|kapda aaya|supplier ka bill|bill chadha) /, t: 'Purchase (fabric / accessory aaya)',
+      w: '+ ▸ Fabric kharida (ya Fabric ▸ + Purchase)', key: 'F9', s: ['Supplier, bill number, item, qty, unit, rate, GST %.', 'Kai item hon to + Ek aur item. Kuch payment diya ho to wo bhi. Save.', 'Purchase cancel: Aur ▸ Purchase ke bill ▸ bill kholo ▸ Cancel.'], say: 'supplier ke bill ki photo bhejo', go: '#/purchase' },
+    { k: / (fabric wapas|kapda wapas|fabric return|kapda return|bacha kapda|bacha fabric) /, t: 'Bacha fabric wapas lena', w: 'Fabric ▸ Bahar pada ▸ lot ▸ Wapas lo', s: ['Kitna wapas aaya likho, Save. Godown mein wapas chadh jaata hai.'], go: '#/fabric' },
+    { k: / (pr|fabric diya|fabric dena|fabric de|fabric dene|kapda diya|kapda dena|kapda de|kapda dene|fabric issue|issue|naam pe|apna maal) /, t: 'Fabric cutting ke liye dena (PR)',
+      w: '+ ▸ Fabric diya (PR)', s: ['Kaunsa fabric aur kitna.', 'Kisko: apni cutting ho to "Apne yahan", warna karigar.', 'Tareeka: Apna maal (fabric aapka) ya Naam pe (keemat karigar ke khaate mein). Save.'], say: 'salim ko 300 m rayon diya', go: '#/prs' },
+    { k: / (cutting|katai|kataai|kata|kate|adda bana|naya adda|lot bana|naya lot|ginti) /, t: 'Cutting / naya adda',
+      w: '+ ▸ Cutting / ginti', s: ['PR chuno, kitna fabric laga, katran.', 'Design, rang, size-wise ginti. Do karigar ko dena ho to Kitne bundle 2. Save.'], say: 'k-101 red 200 pcs kate 240 m', go: '#/home' },
+    { k: / (karigar se karigar|seedha karigar|direct karigar|ek karigar se dusre) /, t: 'Maal ek karigar se seedha doosre ko', w: '+ ▸ Bheja', s: ['Maal wo chuno jo pehle karigar ke paas hai, naye karigar ko bhejo. Pehle wale ki majdoori Mila par apne aap.'], say: 'k-101 red 80 pcs salim se anwar ko bheje', go: '#/home' },
+    { k: / (split|todna|tod|tode|todu|todo|todein|baant|bante|bantna|batna|do karigar|2 karigar) /, t: 'Bundle todna (split)', w: 'Adda kholo ▸ bundle par Split', s: ['Kitne piece alag karne hain, Save. Bheja mein poore se kam piece likhne par bhi apne aap bant jaata hai.'], go: '#/adde' },
+    { k: / (merge|milao|milana|bundle jod|jodna) /, t: 'Bundle milana (merge)', w: 'Adda kholo ▸ Milao (merge)', s: ['Ek hi jagah pade bundle chuno, Save.'], go: '#/adde' },
+    { k: / (bheja|bhejna|bhejne|bheje|bhejo|send|dispatch|maal bhej|maal dena) /, t: 'Maal karigar ko bhejna (Bheja)',
+      w: '+ ▸ Bheja', s: ['Maal chuno ya label scan karo, kisko, kitne piece.', 'Karigar saamne ho to "Maal pahunch bhi gaya" tick karo.', 'Save, phir parchi print ya WhatsApp.'], say: 'k-101 red 80 pcs salim ko bheje', go: '#/home' },
+    { k: / (mila|mile|milna|receive|received|maal wapas|wapas aaya) /, t: 'Maal wapas aaya (Mila)',
+      w: '+ ▸ Mila', s: ['Raaste wala maal chuno, gin kar likho kitne mile.', 'Kam likha to kami maalik ke paas faisle ke liye jaati hai.', 'Reject / B-grade aur Alter alag. Save.'], say: 'salim se 78 mile', go: '#/mila' },
+    { k: / (urgent|jaldi) /, t: 'Urgent maangna', w: 'Adda kholo ▸ Urgent maango', s: ['Kitne piece, kab tak, Bhejo. Karigar ko turant sandesh.'], say: '251 parso tak chahiye', go: '#/adde' },
+    { k: / (label|labels|qr|sticker|barcode) /, t: 'QR label print', w: 'Adda kholo ▸ QR label', s: ['A4 ya thermal (50×30 / 75×50 mm) par print, ya link WhatsApp.', 'Scan: + ▸ Scan QR.'], go: '#/adde' },
+    { k: / scan /, t: 'Label scan', w: '+ ▸ Scan QR', s: ['Camera label par rakho, adda khul jaata hai.'], go: '#/home' },
+    { k: / (parchi|parchee|dhaga|zip|button liya) /, t: 'Market ki parchi', w: '+ ▸ Parchi', s: ['Photo, kahan se, kitne ka, paisa kisne diya, Save.', 'Maalik: Aur ▸ Faisle ▸ Manzoor / Reject.'], say: 'parchi salim 600 dhaga', go: '#/home' },
+    { k: / (kami|shortage|kam mila|kam aaya|dispute) /, t: 'Kami ka faisla', w: 'Aur ▸ Faisle (approvals)', s: ['1: piece kahan gaye (bhejne wala, lene wala, kharab, ginti ki galti).', '2: kitna kaatna hai: Kaato ya Maaf.', 'Baad mein piece mil jaayein to faisla ulat sakte ho.'], say: 'kami ka faisla', go: '#/approvals' },
+    { k: / sample /, t: 'Sample approval', w: 'PR mein "Pehle sample banega" tick ▸ baad mein Aur ▸ Faisle', s: ['Sample aaye to Manzoor ya Reject.'], go: '#/approvals' },
+    { k: / (chup|late|overdue|ruka hua|atka) /, t: 'Late / chup maal', w: 'Adde ▸ Chup filter (Home ke Dhyaan do mein bhi)', s: ['Jitne din khabar na ho tab "Chup" lagta hai, din Settings ▸ Niyam mein badlo.'], say: 'kaun late hai', go: '#/adde' },
+    { k: / (adda|adde|lot|search|khojo|dhundh|dhoondh) /, t: 'Adda dhundhna', w: 'Adde tab ▸ search', key: 'Alt+L', s: ['Number, design ya karigar likho. Filter: Urgent, Taiyaar, Dispute, Chup.'], say: '251 kahan hai', go: '#/adde' },
+
+    { k: / (finished|tayyar maal|taiyaar maal|taiyar maal|ready maal|stock mein lo|stock me lo) /, t: 'Taiyaar maal finished stock mein', w: 'Adda kholo ▸ Finished stock mein lo', s: ['A-grade aur B-grade alag, Save. Ab maal bikne ke liye stock mein hai.'], say: '251 ke 190 fresh 5 b grade stock mein', go: '#/finished' },
+    { k: / stock /, t: 'Stock dekhna', w: 'Aur ▸ Finished stock', key: 'Alt+S', s: ['Design, rang, size, grade-wise.'], say: 'k-101 kitna stock', go: '#/finished' },
+    { k: / (return|wapsi|credit note) /, t: 'Maal wapsi / credit note', w: 'Aur ▸ Sale ke bill ▸ bill kholo ▸ Maal wapsi', s: ['Kaunsa maal kitna wapas, Save. Stock aur udhaar dono theek ho jaate hain.'], go: '#/sales' },
+    { k: / (cancel|delete|edit|badalna|badle|badlu|hatana|hataye|mitana|galat) .*(bill|invoice|voucher|entry|challan|receipt|payment)|(bill|invoice|voucher|entry|challan|receipt|payment) .*(cancel|delete|edit|badalna|badle|hatana|hataye|mitana|galat) /, t: 'Bill / entry edit, cancel, delete',
+      w: 'Bill / voucher kholo ▸ Edit / Cancel / Delete', s: ['Edit: number wahi, hisaab naye se.', 'Cancel: "Cancel" likh kar list mein rehta hai, asar wapas.', 'Delete: sirf sabse aakhri number.', 'Abhi chat se ki hui entry: "wapas lo". Bheja / Mila: adda ▸ Safar se cancel.'], say: 'wapas lo', go: '#/sales' },
+    { k: / (print|pdf|whatsapp|share|email|mail) /, t: 'Print, PDF, WhatsApp', w: 'Bill / parchi / hisaab kholo ▸ Print · PDF · WhatsApp · Email', key: 'Ctrl+P', s: ['Bill ka PDF link customer ko seedha bhej sakte ho.'], go: '#/sales' },
+    { k: / (sale|bill|invoice|bikri|bechna|becha|beche|challan) /, t: 'Sale bill banana', w: '+ ▸ Bill banao', key: 'F8', s: ['Customer chuno (naya ho to + Naya).', 'Finished stock se design, rang, size, pcs, rate.', 'Kitna payment mila, phir Bill banao ▸ Print / PDF / WhatsApp.'], say: 'gupta traders ko k-101 red 20 pcs 400 mein becha', go: '#/sale' },
+
+    { k: / (average|avg|fabric kharch|zyada kaat) /, t: 'Fabric average report', w: 'Aur ▸ Reports ▸ Fabric average', key: 'Alt+R', s: ['Cutter-wise average, tay se kitna zyada, rupaye mein.'], say: 'fabric average', go: '#/report/avg' },
+    { k: / (costing|laagat|lagat|cost|margin) /, t: 'Costing', w: 'Aur ▸ Reports ▸ Costing (design-wise), ya adda ▸ Costing (abhi tak)', s: ['Fabric + har kaam + parchi + overhead = per piece laagat aur margin.'], say: 'costing', go: '#/report/costing' },
+    { k: / (scorecard|score|bharosa|best karigar|accha karigar) /, t: 'Karigar scorecard', w: 'Aur ▸ Reports ▸ Karigar scorecard', s: ['0 se 100: samay, kami, reject.'], say: 'karigar scorecard', go: '#/report/score' },
+    { k: / (wip|maal kahan pada|kitna maal bahar|bahar kitna maal) /, t: 'WIP: maal kahan kitna pada', w: 'Aur ▸ Reports ▸ WIP', s: ['Kis karigar ke paas, kis kaam mein, kitne din se, kitne rupaye ka.'], say: 'wip', go: '#/report/wip' },
+    { k: / (roznamcha|daybook|day book|aaj kya hua) /, t: 'Aaj ka roznamcha', w: 'Aur ▸ Reports ▸ Aaj ka roznamcha', s: ['Aaj ke saare bheja, mila, cutting, payment, bill.'], say: 'aaj ka haal', go: '#/report/day' },
+    { k: / (pnl|p l|p and l|profit|munafa|nuksaan|nuksan|loss|balance sheet|trial balance|trial) /, t: 'P&L, Trial balance, Balance sheet', w: 'Aur ▸ Accounts ▸ P&L · Trial balance · Balance sheet', s: ['Tareekh chuno. Excel mein utaar sakte ho.'], say: 'munafa  ·  balance sheet', go: '#/accounts' },
+    { k: / (lock|mahina band|month lock) /, t: 'Mahina lock', w: 'Aur ▸ Accounts ▸ Mahina lock', s: ['Band mahine mein koi entry nahi badalti. GST lock alag.'], go: '#/fin/locks' },
+    { k: / tally /, t: 'Tally export', w: 'Aur ▸ Tally export', s: ['Pehli baar Masters XML, phir har mahine Vouchers XML.', 'Tally ▸ Import ▸ Data. Pehle dummy company mein try karo.'], go: '#/tally' },
+    { k: / (garment type|kaam ka kram|route|size|sizes|process) /, t: 'Garment type, size, kaam ka kram', w: 'Aur ▸ Settings ▸ Garment type (process: Process / rate)', s: ['Process jodo, hatao, aage-peeche karo. Size aur set ke hisse. Standard average.'], go: '#/settings?tab=types' },
+    { k: / (niyam|rules|rule|chup ke din|uplift|overhead) /, t: 'Niyam (rules)', w: 'Aur ▸ Settings ▸ Niyam', s: ['Chup ke din, naam pe %, kami ka rate, overhead %, raat ko sandesh band, GST ki seema.'], say: 'chup ke din 4  ·  naam pe 12%  ·  overhead 8%', go: '#/settings?tab=rules' },
+    { k: / (suvidha|feature|features|module) /, t: 'Suvidha chalu / band', w: 'Aur ▸ Settings ▸ Suvidha', s: ['Jo kaam nahi chahiye use band karo, screen saaf rehti hai.', 'Kuch naya chahiye to Shivam Kumar (98210 86185) ko bata do, aapke hisaab se ban jaata hai.'], go: '#/settings?tab=mods' },
+    { k: / (logo|gstin|dukaan ka naam|shop name|shop ka naam|firm ka naam|bank details|upi|theme|rang roop) /, t: 'Dukaan ki jaankari, logo, rang', w: 'Aur ▸ Settings ▸ Dukaan · Rang-roop', s: ['Naam, pata, GSTIN, bank / UPI, bill ki sharten, logo, rang.'], go: '#/settings' },
+    { k: / (audit|kisne kya kiya|kisne badla|history) /, t: 'Kisne kya kiya', w: 'Aur ▸ Kisne kya kiya (audit)', s: ['Har badlaav naam aur samay ke saath.'], go: '#/audit' },
+    { k: / (backup|data download|data export|mera data) /, t: 'Backup aur aapka data', s: ['Roz raat apne aap backup, pichhle 14 din ka.', 'Poore data ki Excel jab chaho: Shivam Kumar (98210 86185).'] },
+    { k: / (partner|batwara|hissa) /, t: 'Partner ka munafa batwara', w: 'Aur ▸ Partner ka munafa batwara', s: ['Hissa %, partner ki salary, poonji par byaaj, phir batwara.'], go: '#/partners' },
+    { k: / (offline|net nahi|internet nahi|no internet) /, t: 'Net na ho to', s: ['Bheja / Mila ki entry phone mein rukti hai, net aate hi apne aap chali jaati hai. Dobara nahi banti.'] },
+    { k: / (sahayak|voice|bol kar|photo se|mic|chat se) /, t: 'Sahayak (chat se entry)', w: 'Home ka Sahayak dabba, Aur ▸ Sahayak, ya Telegram', s: ['Jaise munim ko bolte ho waise likho, ya mic dabakar bolo, ya bill ki photo bhejo.', 'Khaaka dekho, Save. Badalna ho to "nahi 40", galat ho to "wapas lo".'], say: 'help' },
+    { k: / (karigar|kaarigar|fabricator|tailor|thekedar|worker) /, t: 'Naya karigar', w: 'Karigar tab ▸ + Naya', key: 'Alt+K', s: ['Naam, mobile, kaunsa kaam, fabric ka tareeka (Apna maal / Naam pe), Save.', 'Phir naam ▸ Setting: rate, app ka PIN, Telegram.'], say: 'naya karigar Imran 9876543210 silai', go: '#/karigar' },
+    { k: / (fabric|kapda|godown) /, t: 'Fabric dekhna', w: 'Fabric tab: Godown · Bahar pada · Naam pe', key: 'Alt+B', s: ['Har meter abhi kahan hai, kitne rupaye ka.'], go: '#/fabric' },
+    { k: / (report|reports) /, t: 'Reports', w: 'Aur ▸ Reports', key: 'Alt+R', s: ['Costing, Fabric average, Kami, Karigar scorecard, WIP, Aaj ka roznamcha, Receivable / Payable, Job-work.'], say: 'fabric average  ·  costing  ·  karigar scorecard  ·  wip  ·  munafa', go: '#/reports' },
+    { k: / (setting|settings) /, t: 'Settings', w: 'Aur ▸ Settings', s: ['Dukaan · Garment type · Process / rate · Niyam · Suvidha · Rang-roop.'], go: '#/settings' }
+  ];
+  var MENU = ['unit kaise banaye', 'naya item kaise banaye', 'sale bill kaise banaye', 'karigar ko payment kaise de', 'bill cancel kaise kare', 'report kahan milega', 'user kaise delete kare', 'tally export kaise kare'];
+
+  function topic_(k) { for (var i = 0; i < TOPICS.length; i++) if (TOPICS[i].k.test(k)) return TOPICS[i]; return null; }
+  function card_(t) {
+    var L = ['📘 ' + tr_(t.t)];
+    if (t.w) L.push(tr_('Kahan') + ': ' + tr_(t.w) + (t.key ? '  ·  ' + tr_('Key') + ': ' + t.key : ''));
+    (t.s || []).forEach(function (s, i) { L.push((i + 1) + '. ' + tr_(s)); });
+    if (t.note) L.push('ℹ ' + tr_(t.note));
+    if (t.say) L.push('', '💬 ' + tr_('Yahin likh kar bhi ho jaata hai') + ': "' + t.say.split('  ·  ').join('" · "') + '"');
+    return L.join('\n');
+  }
+  /** "kaise karein" wala sawaal? → { text, buttons } (go wala button sirf app mein dikhta hai). Sheet nahi padhi jaati. */
+  function how(ctx, text) {
+    var k = ' ' + Memory.norm(text) + ' ';
+    var strong = STRONG.test(k), weak = !strong && WEAK.test(k) && !/\d/.test(k);
+    if (!strong && !weak) return null;
+    var t = topic_(k.replace(STRONG, ' ').replace(WEAK, ' ') + ' ') || topic_(k);
+    if (!t) {
+      if (!strong) return null;
+      return { text: tr_('Kis cheez ke baare mein poochna hai? Aise likho') + ':\n' + MENU.map(function (m) { return '• ' + m; }).join('\n') + '\n\n' + tr_('Entry ke liye seedha likho, jaise') + ': "k-101 red 80 pcs salim ko bheje". ' + tr_('Poori list') + ': help', st: null };
+    }
+    return { text: card_(t), buttons: t.go ? [[{ text: '📲 ' + tr_('Screen kholo'), go: t.go }]] : [], st: null };
+  }
+
+  // ───────── chat se kaam (app ke ROUTE se, wahi haq) ─────────
+  function call_(ctx, action, data) {
+    var r = ROUTES[action]; if (!r) throw apiError_('Ye kaam abhi chat se nahi hota');
+    if (r.perm) Auth.require(ctx.user, r.perm);
+    if (r.mod) Profile.require(r.mod);
+    if (r.w && Tenant.readOnly() && !(ctx.user && ctx.user.role === 'super_admin')) throw apiError_('Software ka plan khatam ho gaya hai — abhi sirf dekh sakte hain. ' + PRODUCT.name + ' se baat karein.');
+    var out = r.fn(ctx, data || {});
+    if (r.w) { try { Notify.flush(); } catch (e) { } }
+    return out;
+  }
+  var MAKE = / (naya|nayi|naye|new|add|create|bana|banao|bana do|banado|banana|jodo|jod do|jodna|नया|नयी) /;
+  var DROP = / (hatao|hata do|hatado|hatana|delete|remove|nikalo|nikal do|band karo|band kar do|mitao) /;
+  var STOP = { naya: 1, nayi: 1, naye: 1, 'new': 1, add: 1, create: 1, bana: 1, banao: 1, banado: 1, banana: 1, 'do': 1, jodo: 1, jod: 1, jodna: 1, ek: 1, a: 1, an: 1, the: 1, ka: 1, ki: 1, ke: 1, ko: 1, karo: 1, kar: 1, kardo: 1, please: 1, plz: 1, naam: 1, name: 1, wala: 1, wali: 1, hai: 1, hatao: 1, hata: 1, hatado: 1, hatana: 1, 'delete': 1, remove: 1, nikalo: 1, nikal: 1, band: 1, mitao: 1, unit: 1, units: 1, item: 1, items: 1, design: 1, user: 1, staff: 1, login: 1, of: 1, 'for': 1, to: 1, 'नया': 1, 'नयी': 1 };
+  function words_(text) { return String(text || '').replace(/[,;:!?"'()]/g, ' ').split(/\s+/).filter(Boolean); }
+  function rest_(text, extraStop) { return words_(text).filter(function (w) { var l = w.toLowerCase(); return !STOP[l] && !(extraStop && extraStop[l]); }); }
+  function title_(s) { return String(s || '').replace(/\s+/g, ' ').trim().replace(/(^|\s)([a-z])/g, function (m, a, b) { return a + b.toUpperCase(); }); }
+  var ROLES = { munim: 'munim', manager: 'manager', accountant: 'accountant', accounts: 'accountant', maalik: 'owner', malik: 'owner', owner: 'owner' };
+  var REPORTS = [
+    { k: /^(fabric average|fabric avg|average report|avg report|fabric average report|fabric ka average|average dikhao)$/, op: 'avg' },
+    { k: /^(karigar scorecard|scorecard|score card|karigar score|karigar ka score)$/, op: 'score' },
+    { k: /^(costing|costing report|costing dikhao|design costing|laagat|lagat)$/, op: 'costing' },
+    { k: /^(wip|wip report|maal kahan pada|maal kaha pada|kitna maal bahar|bahar kitna maal)$/, op: 'wip' },
+    { k: /^(munafa|munafa kitna|munafa batao|p l|pnl|p and l|profit|profit and loss|munafa nuksaan|is mahine ka munafa)$/, op: 'pnl' },
+    { k: /^(balance sheet|balancesheet|balance sheet dikhao)$/, op: 'bs' }
+  ];
+
+  /** Kaam ka khaaka (kind:'g') ya seedha jawab. null = mera nahi. */
+  function rule(ctx, text) {
+    var k = ' ' + Memory.norm(text) + ' ', bare = k.trim();
+    for (var i = 0; i < REPORTS.length; i++) if (REPORTS[i].k.test(bare)) return { answer: report_(ctx, REPORTS[i].op) };
+    var make = MAKE.test(k), drop = DROP.test(k);
+    if (/ (unit|units) /.test(k) && (make || drop) && k.split(' ').length <= 9) {
+      var nm = rest_(text)[0] || ''; return { kind: 'g', op: drop ? 'unit_del' : 'unit', name: nm };
+    }
+    if (/ (item|accessory|accessories) /.test(k) && make && !drop) {
+      var acc = / (accessory|accessories|trim) /.test(k), w = rest_(text, { accessory: 1, accessories: 1, trim: 1, fabric: 1, gst: 1, hsn: 1, kism: 1, unit: 1 }), d = { kind: 'g', op: 'item', category: acc ? 'accessory' : 'fabric', name: '', unit: '', gst: '', hsn: '' };
+      var g = /(?:gst\s*)?(\d{1,2}(?:\.\d+)?)\s*(?:%|percent|pratishat)/i.exec(text) || /gst\s*(\d{1,2}(?:\.\d+)?)/i.exec(text); if (g) d.gst = Number(g[1]);
+      var hs = /hsn\s*(\d{4,8})/i.exec(text) || /(?:^|\s)(\d{4}|\d{6}|\d{8})(?=\s|$)/.exec(text); if (hs) d.hsn = hs[1];
+      var nameW = [];
+      w.forEach(function (x) { var l = x.toLowerCase().replace(/%$/, ''); if (g && (l === String(g[1]) || x === g[0].trim())) return; if (hs && l === hs[1]) return; if (/^(percent|pratishat|%)$/.test(l)) return; nameW.push(x); });
+      d._words = nameW; return d;
+    }
+    if (/ design /.test(k) && make && !drop) {
+      var dw = rest_(text, { garment: 1, type: 1, price: 1, rate: 1, rs: 1, mein: 1, me: 1, ka: 1 }), price = 0, nmw = [];
+      dw.forEach(function (x) { var n = Number(String(x).replace(/[₹,]/g, '').replace(/^rs/i, '')); if (/^(₹|rs)?\d+(\.\d+)?$/i.test(x) && n >= 20 && nmw.length) price = n; else nmw.push(x); });
+      return { kind: 'g', op: 'design', _words: nmw, price: price };
+    }
+    var isUser = / (user|staff|login|munim|manager|accountant) /.test(k);
+    if (isUser && drop) { var who = rest_(text, { munim: 1, manager: 1, accountant: 1, ka: 1, ki: 1, ko: 1, se: 1 })[0] || ''; return { kind: 'g', op: 'user_del', who: who }; }
+    if (isUser && make && / (user|staff|login) /.test(k)) {
+      var role = 'munim', mob = ''; words_(text).forEach(function (x) { var l = x.toLowerCase(); if (ROLES[l]) role = ROLES[l]; });
+      var mm = /([6-9]\d{9})/.exec(String(text).replace(/[\s-]/g, '')); if (mm) mob = mm[1];
+      var uw = rest_(text, { munim: 1, manager: 1, accountant: 1, accounts: 1, maalik: 1, malik: 1, owner: 1, role: 1 }).filter(function (x) { return !/\d{6,}/.test(x); });
+      return { kind: 'g', op: 'user', name: title_(uw.slice(0, 3).join(' ')), role: role, mobile: mob };
+    }
+    var st = /^(chup|stale)( ke| ka)?( din)? (\d{1,2})( din)?$|^(\d{1,2}) din (mein |me )?chup$/.exec(bare); if (st) return { kind: 'g', op: 'set', key: 'stale_days', val: Number(st[4] || st[6]), label: 'Kitne din chup rahe to "Chup" dikhe' };
+    var up = /^naam pe (\d{1,2}(?:\.\d+)?) ?(%|percent|pratishat)?( zyada)?$/.exec(bare); if (up) return { kind: 'g', op: 'set', key: 'debit_uplift_pct', val: Number(up[1]), label: 'Naam pe: kitna % zyada chadhana hai' };
+    var oh = /^overhead (\d{1,2}(?:\.\d+)?) ?(%|percent|pratishat)?$/.exec(bare); if (oh) return { kind: 'g', op: 'set', key: 'overhead_pct', val: Number(oh[1]), label: 'Overhead % (costing mein)' };
+    return null;
+  }
+
+  function userFind_(who) {
+    var k = String(who || '').toLowerCase(); if (!k) return null;
+    var live = Db.all('Users').filter(function (u) { return String(u.username).indexOf('~del~') !== 0 && u.role !== 'karigar' && u.role !== 'super_admin'; });
+    return live.filter(function (u) { return String(u.username).toLowerCase() === k; })[0] || live.filter(function (u) { return String(u.name || '').toLowerCase().split(/\s+/)[0] === k; })[0] || null;
+  }
+  function out_(d, L, miss) {
+    miss.forEach(function (m) { L.push('❓ ' + tr_(m)); });
+    var ready = !miss.length;
+    return { text: L.join('\n'), buttons: ready ? [[{ text: '✔ ' + tr_('Save'), data: 'Z|K|save' }, { text: '✖ ' + tr_('Chhodo'), data: 'Z|K|no' }]] : [[{ text: '✖ ' + tr_('Chhodo'), data: 'Z|K|no' }]], st: { kaam: d }, ready: ready };
+  }
+  function check(ctx, d) {
+    var L = [], miss = [], can = function (p) { return Auth.can(ctx.user, p); };
+    if (d.op === 'unit' || d.op === 'unit_del') {
+      if (!(can('purchase') || can('fabric') || can('masters'))) miss.push('Unit banane ka haq is login ko nahi hai');
+      L.push((d.op === 'unit' ? '📏 ' + tr_('Naya unit') : '🗑 ' + tr_('Unit hatana')) + ' — ' + tr_('khaaka'), tr_('Unit') + ': ' + (d.name || '?'));
+      if (!d.name) miss.push('Unit ka naam likho, jaise: naya unit dozen');
+      else if (d.op === 'unit' && Masters.units().some(function (u) { return u.toLowerCase() === String(d.name).toLowerCase(); })) miss.push('"' + d.name + '" pehle se hai');
+    } else if (d.op === 'item') {
+      if (!(can('purchase') || can('fabric') || can('masters'))) miss.push('Naya item kharid ke haq wala login bana sakta hai');
+      if (!d.name) {
+        var us = {}; Masters.units().forEach(function (u) { us[u.toLowerCase()] = u; });
+        var nm = []; (d._words || []).forEach(function (x) { var l = x.toLowerCase(); if (!d.unit && us[l] && nm.length) d.unit = us[l]; else nm.push(x); });
+        d.name = title_(nm.join(' ')); delete d._words;
+      }
+      L.push('📦 ' + tr_('Naya item') + ' — ' + tr_('khaaka'), d.name || '?', tr_('Kism') + ': ' + (d.category === 'accessory' ? 'Accessory' : 'Fabric') + ' · ' + tr_('Unit') + ': ' + (d.unit || 'm') + (d.gst !== '' ? ' · GST ' + d.gst + '%' : '') + (d.hsn ? ' · HSN ' + d.hsn : ''));
+      if (!d.name) miss.push('Item ka naam likho, jaise: naya item Cotton 60 fabric m 5%');
+      else if (Db.all('Items').some(function (x) { return String(x.name).toLowerCase().replace(/[^a-z0-9]/g, '') === String(d.name).toLowerCase().replace(/[^a-z0-9]/g, ''); })) miss.push('Item "' + d.name + '" pehle se hai');
+    } else if (d.op === 'design') {
+      if (!(can('entry') || can('fabric') || can('masters'))) miss.push('Naya design banane ka haq nahi hai');
+      if (!d.name) {
+        var gts = Db.all('GarmentTypes'), nw = [];
+        (d._words || []).forEach(function (x) { var l = x.toLowerCase(), g = gts.filter(function (t) { return String(t.code).toLowerCase() === l || String(t.name).toLowerCase() === l; })[0]; if (g && !d.garment_type && nw.length) d.garment_type = g.code; else nw.push(x); });
+        d.name = nw.join(' ').trim(); delete d._words;
+      }
+      var gt = d.garment_type ? Db.findOne('GarmentTypes', 'code', d.garment_type) : null;
+      L.push('🏷 ' + tr_('Naya design') + ' — ' + tr_('khaaka'), d.name || '?', (gt ? gt.name : tr_('Garment type: pehla wala')) + (d.price ? ' · ' + tr_('Sale price') + ' ₹' + d.price : ''));
+      if (!d.name) miss.push('Design ka naam / number likho, jaise: naya design K-301 kurti 450');
+      else if (Masters.designByName(d.name)) miss.push('Design "' + d.name + '" pehle se hai');
+    } else if (d.op === 'user') {
+      if (!can('users')) miss.push('Naya user sirf Users wale haq ka login bana sakta hai');
+      if (!d.username && d.name) { var base = String(d.name).toLowerCase().split(/\s+/)[0].replace(/[^a-z0-9]/g, '') || 'staff', un = base, n = 1; var taken = function (x) { return Db.all('Users').some(function (u) { var s = String(u.username); return s === x || (s.indexOf('~del~') === 0 && s.split('~').slice(3).join('~') === x); }); }; while (taken(un) && n < 50) un = base + (++n); d.username = un; }
+      L.push('👤 ' + tr_('Naya user') + ' — ' + tr_('khaaka'), (d.name || '?') + ' · ' + ({ owner: tr_('Maalik'), manager: 'Manager', munim: tr_('Munim'), accountant: 'Accountant' }[d.role] || d.role), tr_('Username') + ': ' + (d.username || '?') + (d.mobile ? ' · ' + d.mobile : ''), tr_('Password Save par banega aur yahin dikhega. Pehli login ke baad wo khud badal le.'));
+      if (!d.name) miss.push('Naam likho, jaise: naya user Sunil munim');
+    } else if (d.op === 'user_del') {
+      if (!can('users')) miss.push('User sirf Users wale haq ka login hata sakta hai');
+      var u = userFind_(d.who); if (u) { d.user_id = u.id; d.user_name = u.name || u.username; }
+      L.push('🗑 ' + tr_('User delete') + ' — ' + tr_('khaaka'), u ? (u.name || u.username) + ' (' + u.username + ')' : '?', tr_('Login band ho jaayega. Purani entries par naam rahega.'));
+      if (!u) miss.push(d.who ? '"' + d.who + '" naam ka user nahi mila' : 'Kis user ko hatana hai? Jaise: user hatao sunil');
+      else if (String(u.id) === String(ctx.user.id)) miss.push('Apna hi login delete nahi kar sakte');
+    } else if (d.op === 'set') {
+      if (!can('settings')) miss.push('Settings sirf maalik badal sakta hai');
+      L.push('⚙ ' + tr_('Setting badlo') + ' — ' + tr_('khaaka'), tr_(d.label) + ': ' + tr_('pehle') + ' ' + (Db.setting(d.key, '') || '—') + ' → ' + tr_('ab') + ' ' + d.val);
+      if (!(d.val >= 0 && d.val <= 60)) miss.push('Number 0 se 60 ke beech');
+    }
+    return out_(d, L, miss);
+  }
+  function pass_() { var s = ''; for (var i = 0; i < 6; i++) s += Math.floor(Math.random() * 10); return s; }
+  function save(ctx, d0) {
+    var r = check(ctx, JSON.parse(JSON.stringify(d0))), d = r.st.kaam;
+    if (!r.ready) return { text: '⚠ ' + tr_('Abhi nahi ho sakta') + '\n' + r.text, buttons: r.buttons, st: r.st };
+    if (d.op === 'unit') { var u = call_(ctx, 'masters.saveUnit', { name: d.name }); return { text: '✔ ' + tr_('Unit bana') + ': ' + u.name + '\n' + tr_('Ab har unit ki list mein dikhega.'), st: {} }; }
+    if (d.op === 'unit_del') { call_(ctx, 'masters.saveUnit', { name: d.name, remove: true }); return { text: '✔ ' + tr_('Unit hata diya') + ': ' + d.name, st: {} }; }
+    if (d.op === 'item') { var it = call_(ctx, 'quick.item', { name: d.name, category: d.category, unit: d.unit || 'm', gst_rate: d.gst === '' ? '' : d.gst, hsn: d.hsn }); return { text: '✔ ' + tr_('Item bana') + ': ' + it.name + ' (' + it.unit + ')', st: {} }; }
+    if (d.op === 'design') { var ds = call_(ctx, 'quick.design', { name: d.name, garment_type: d.garment_type || '', sale_price: d.price || 0 }); return { text: '✔ ' + tr_('Design bana') + ': ' + ds.name + ' (' + ds.code + ')' + '\n' + tr_('Photo aur average: Aur ▸ Design'), st: {} }; }
+    if (d.op === 'user') {
+      var pw = pass_(); call_(ctx, 'users.save', { username: d.username, name: d.name, password: pw, role: d.role, mobile: d.mobile || '' });
+      return { text: '✔ ' + tr_('User bana') + ': ' + d.name + '\n' + tr_('Username') + ': ' + d.username + '\n' + tr_('Password') + ': ' + pw + '\n' + tr_('Ye unhe bata do. Pehli login ke baad Aur ▸ Password badlo.'), st: {} };
+    }
+    if (d.op === 'user_del') { call_(ctx, 'users.remove', { id: d.user_id }); return { text: '✔ ' + tr_('User hata diya') + ': ' + d.user_name + '\n' + tr_('Purani entries par naam waise hi hai.'), st: {} }; }
+    if (d.op === 'set') { var o = {}; o[d.key] = String(d.val); call_(ctx, 'settings.save', o); return { text: '✔ ' + tr_(d.label) + ': ' + d.val, st: {} }; }
+    return { text: tr_('Ye purana ho gaya — dobara bhejein.'), st: {} };
+  }
+
+  // ───────── report chat mein ─────────
+  function rs_(n) { var v = Math.round(num_(n)); return (v < 0 ? '-₹' : '₹') + Math.abs(v).toLocaleString('en-IN'); }
+  function month_() { var t = today_(); return { from: t.slice(0, 8) + '01', to: t }; }
+  function report_(ctx, op) {
+    try {
+      var L = [], m = month_();
+      if (op === 'avg') {
+        var a = call_(ctx, 'reports.fabricAverage', m); L.push('✂ ' + tr_('Fabric average') + ' · ' + tr_('is mahine'));
+        if (!a.by_cutter.length) L.push(tr_('Is mahine koi cutting nahi.'));
+        a.by_cutter.slice(0, 8).forEach(function (c) { L.push('• ' + c.cutter + ': ' + c.avg_actual + ' / pc (' + tr_('tay') + ' ' + c.avg_std + ')' + (c.excess_cost > 0 ? ' · ' + tr_('zyada') + ' ' + rs_(c.excess_cost) : '')); });
+        if (a.total_excess_cost > 0) L.push(tr_('Kul zyada kapda') + ': ' + rs_(a.total_excess_cost));
+      } else if (op === 'score') {
+        var s = call_(ctx, 'reports.scorecard', {}).filter(function (r) { return r.score !== ''; }); L.push('⭐ ' + tr_('Karigar scorecard'));
+        if (!s.length) L.push(tr_('Abhi score nahi bana (5 kaam poore hone par banta hai).'));
+        s.slice(0, 8).forEach(function (r) { L.push('• ' + r.name + ': ' + r.score + ' / 100 · ' + r.jobs + ' ' + tr_('kaam')); });
+      } else if (op === 'costing') {
+        var c = call_(ctx, 'reports.costing', {}); L.push('💰 ' + tr_('Costing (design-wise)'));
+        if (!c.length) L.push(tr_('Abhi koi adda nahi.'));
+        c.slice(0, 8).forEach(function (g) { L.push('• ' + g.design_name + ': ' + rs_(g.cost_per_pc) + ' / pc' + (g.sale_price > 0 ? ' · ' + tr_('bikri') + ' ' + rs_(g.sale_price) + ' · margin ' + g.margin_pct + '%' : '')); });
+      } else if (op === 'wip') {
+        var w = call_(ctx, 'reports.wip', {}), by = {}; w.rows.forEach(function (r) { var k = r.holder || '?'; by[k] = (by[k] || 0) + num_(r.qty); });
+        L.push('🧵 WIP · ' + tr_('maal kahan pada'));
+        Object.keys(by).sort(function (x, y) { return by[y] - by[x]; }).slice(0, 10).forEach(function (k) { L.push('• ' + k + ': ' + Math.round(by[k]) + ' pcs'); });
+        if (w.value) L.push(tr_('Kul') + ': ' + tr_('fabric') + ' ' + rs_(w.value.fabric) + ' · WIP ' + rs_(w.value.wip) + ' · ' + tr_('finished') + ' ' + rs_(w.value.finished));
+      } else if (op === 'pnl') {
+        var p = call_(ctx, 'accounts.pnl', m); L.push('📊 ' + tr_('Munafa-nuksaan') + ' · ' + tr_('is mahine'));
+        L.push(tr_('Aamdani') + ': ' + rs_(p.total_income), tr_('Kharche') + ': ' + rs_(p.total_expense), tr_('Stock se pehle munafa') + ': ' + rs_(p.profit_before_stock));
+        (p.expense || []).sort(function (x, y) { return y.amount - x.amount; }).slice(0, 5).forEach(function (e) { L.push('• ' + e.name + ': ' + rs_(e.amount)); });
+      } else if (op === 'bs') {
+        var b = call_(ctx, 'accounts.balanceSheet', { to: today_() }); L.push('📒 ' + tr_('Balance sheet') + ' · ' + today_());
+        L.push(tr_('Assets') + ': ' + rs_(b.total_assets), tr_('Liabilities') + ': ' + rs_(b.total_liabilities));
+      }
+      L.push('', tr_('Poori report') + ': ' + tr_('Aur ▸ Reports'));
+      return L.join('\n');
+    } catch (e) { return '⚠ ' + Words.apply(tr_(e.message || String(e))); }
+  }
+
+  var HELP = ['• naya unit dozen  ·  naya item Cotton 60 fabric m 5%  ·  naya design K-301 kurti 450', '• naya user Sunil munim  ·  user hatao sunil  ·  chup ke din 4  ·  naam pe 12%', '• fabric average  ·  costing  ·  karigar scorecard  ·  wip  ·  munafa  ·  balance sheet', '• Kuch bhi poochho: "unit kaise banaye", "bill cancel kaise kare", "tally export kahan milega"'];
+  return { how: how, rule: rule, check: check, save: save, HELP: HELP, _topic: function (t) { var x = topic_(' ' + Memory.norm(t) + ' '); return x ? x.t : null; } };
+})();
+
+
 // ===== Kaam.gs =====
 /**
  * Kaam — Sahayak ke saath wale kaam jo pehle sirf app se hote the (v1.5.0). Telegram aur app dono ke chat mein chalte hain.
@@ -4398,8 +4721,9 @@ var Kaam = (function () {
   }
 
   // ───────── save ─────────
-  function check_(ctx, d) { return d.kind === 'cut' ? cutCheck_(ctx, d) : d.kind === 'party' ? partyCheck_(ctx, d) : contraCheck_(ctx, d); }
+  function check_(ctx, d) { return d.kind === 'g' ? Guide.check(ctx, d) : d.kind === 'cut' ? cutCheck_(ctx, d) : d.kind === 'party' ? partyCheck_(ctx, d) : contraCheck_(ctx, d); }
   function save_(ctx, d0) {
+    if (d0 && d0.kind === 'g') return Guide.save(ctx, d0);
     var r = check_(ctx, JSON.parse(JSON.stringify(d0))), d = r.st.kaam;
     if (!r.ready) return { text: '⚠ ' + tr_('Abhi entry nahi ban sakti') + '\n' + r.text, buttons: r.buttons, st: r.st };
     if (d.kind === 'cut') {
@@ -4415,7 +4739,7 @@ var Kaam = (function () {
     var j = Accounts.journal(ctx, { vtype: 'Contra', date: today_(), narration: (d.dir === 'in' ? 'Cash bank mein jama' : 'Bank se cash nikala') + ' (chat se)', lines: d.dir === 'in' ? [{ ledger_id: bank.id, dr: d.amount, cr: 0 }, { ledger_id: cash.id, dr: 0, cr: d.amount }] : [{ ledger_id: cash.id, dr: d.amount, cr: 0 }, { ledger_id: bank.id, dr: 0, cr: d.amount }] });
     return { text: '✔ ' + (d.dir === 'in' ? rs_(d.amount) + ' ' + tr_('bank mein jama') : rs_(d.amount) + ' ' + tr_('bank se nikale')) + ' · ' + j.vno, st: {} };
   }
-  function amend_(ctx, d, text, sc) {
+  function amend_(ctx, d, text, sc) { if (d && d.kind === 'g') return null;
     var n = JSON.parse(JSON.stringify(d)), ch = false, t = ' ' + String(text).toLowerCase() + ' ';
     if (d.kind === 'cut') {
       var m = /(\d+(?:\.\d+)?)\s*(m|mtr|meter|metre|mt|kg|kilo)(?=\s)/.exec(t); if (m) { n.used = Number(m[1]); t = t.replace(m[0], ' '); ch = true; }
@@ -4446,24 +4770,32 @@ var Kaam = (function () {
       return null;
     }
     var text = str_(inp.text).slice(0, 600); if (!text || (inp.images || []).length) return null;
-    var key = Memory.norm(text), sc = Memory.scan(text);
+    var key = Memory.norm(text), gh = Guide.how(ctx, text);
+    if (gh) {
+      gh.st = st;
+      if (st.draft || st.fix || pend) { gh.text += '\n\n' + tr_('Pichhla khaaka abhi bhi khula hai — "Save" ya "Chhodo".'); gh.buttons = (gh.buttons || []).concat(pend ? [[{ text: '✔ ' + tr_('Save'), data: 'Z|K|save' }, { text: '✖ ' + tr_('Chhodo'), data: 'Z|K|no' }]] : [[{ text: '✔ ' + tr_('Save'), data: 'Z|Y' }, { text: '✖ ' + tr_('Chhodo'), data: 'Z|N' }]]); }
+      return gh;
+    }                                   // "kaise karein" ka jawab: Sheet nahi padhi jaati, khula khaaka waise hi rehta hai
+    var sc = Memory.scan(text);
     try {
+      var gr = Guide.rule(ctx, text);
+      if (gr && gr.answer) return { text: gr.answer, st: st };
       if (pend) {
         if (/^(haan|han|ha|ji|yes|ok|okay|theek|thik|theek hai|sahi|save|kar do|kardo|bana do|हाँ|हां)$/.test(key)) return save_(ctx, pend);
         if (/^(nahi|na|no|cancel|rehne do|chhodo|chodo|wapas lo|hatao|नहीं)$/.test(key)) return { text: tr_('Theek hai, ye chhod diya.'), st: {} };
-        var fresh = cutRule_(text, sc) || partyRule_(text, sc) || contraRule_(text, sc);
+        var fresh = gr || cutRule_(text, sc) || partyRule_(text, sc) || contraRule_(text, sc);
         if (!fresh) { var am = amend_(ctx, pend, text, sc); if (am) return check_(ctx, am); return null; }
       }
       if (/(^| )(kami ka faisla|kami ke faisle|faisla karo|faisla karna hai|kami dikhao|shortage dikhao)( |$)/.test(key)) return shortages_(ctx);
       var rc = recurring_(ctx, text); if (rc) return rc;
       var g = typeof Books !== 'undefined' ? Books.chat(ctx, text) : null; if (g) return g;
-      var d = cutRule_(text, sc) || partyRule_(text, sc) || contraRule_(text, sc);
+      var d = gr || cutRule_(text, sc) || partyRule_(text, sc) || contraRule_(text, sc);
       if (d) return check_(ctx, d);
     } catch (e2) { return { text: '⚠ ' + Words.apply(tr_(e2.message || String(e2))), st: {} }; }
     return null;
   }
   var HELP = ['• k-101 red 200 pcs kate 240 m  (cutting / naya adda)', '• naya karigar Imran 9876543210 silai  ·  naya customer Gupta Traders 98…', '• bank mein 20000 jama  ·  bank se 10000 nikale', '• kami ka faisla  ·  har mahine kiraya 15000 5 tarikh  ·  har mahine wale kharche', '• gstr1 november  ·  bank statement (CSV) ya 2B (JSON) ki file bhejo'];
-  return { handle: handle, recurringDue: recurringDue, HELP: HELP };
+  return { handle: handle, recurringDue: recurringDue, HELP: HELP.concat(typeof Guide !== 'undefined' ? Guide.HELP : []) };
 })();
 
 

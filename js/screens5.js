@@ -60,9 +60,9 @@
         var eg = function (s) { return h('button', { class: 'chat-eg', onClick: function () { ta.value = s; ta.focus(); } }, s); };
         thread.appendChild(h('div', { class: 'card', style: { padding: '16px' } }, [
           h('div', { class: 'b', style: { fontSize: '16px' } }, T('Jaise bolte ho waise likho')),
-          h('div', { class: 'small mute mt' }, T('Maal bheja / mila, paisa diya / aaya, kharcha, parchi ki photo, ya sawaal. Pehle khaaka dikhega, phir Save.')),
-          h('div', { class: 'mt' }, [eg('251 ke 200 pcs salim ko silai ke liye bheje'), eg('251 salim se 195 mila'), eg('salim ko 5000 diye cash'), eg('chai 120'), eg('251 kahan hai'), eg('salim ke paas kitna maal hai')]),
-          h('div', { class: 'xs mute mt' }, T('Bol kar likhna ho to keyboard ka mic dabaiye. Parchi ya supplier ke bill ki photo ke liye ＋ dabaiye (photo padhne ke liye AI chalu honi chahiye).'))]));
+          h('div', { class: 'small mute mt' }, T('Software ka har kaam yahin se: maal bheja / mila, cutting, bill, paisa, kharcha, naya item / unit / design / user, report. Kuch bhi poochho: "unit kaise banaye". Pehle khaaka dikhega, phir Save.')),
+          h('div', { class: 'mt' }, [eg('251 ke 200 pcs salim ko silai ke liye bheje'), eg('251 salim se 195 mila'), eg('salim ko 5000 diye cash'), eg('chai 120'), eg('251 kahan hai'), eg('naya unit dozen'), eg('fabric average'), eg('sale bill kaise cancel kare')]),
+          h('div', { class: 'xs mute mt' }, T('Bol kar likhna ho to mic dabaiye. Parchi ya supplier ke bill ki photo ke liye ＋ dabaiye.'))]));
         return;
       }
       var last = -1; conv.msgs.forEach(function (m, i) { if (m.who === 'bot' && m.res && m.res.draft && !m.res.answer) last = i; });
@@ -75,7 +75,7 @@
         {
           var kids2 = [h('div', null, m.text)];
           if (m.file && m.file.text) kids2.push(h('button', { class: 'btn ghost mt', onClick: (function (f) { return function () { var a = h('a', { href: URL.createObjectURL(new Blob([f.text], { type: f.mime || 'text/plain' })), download: f.name || 'file.txt' }); document.body.appendChild(a); a.click(); setTimeout(function () { a.remove(); }, 500); }; })(m.file) }, [UI.icon('file', 18), ' ', m.file.name]));
-          if (m.buttons && m.buttons.length && i === conv.msgs.length - 1) m.buttons.forEach(function (row) { kids2.push(h('div', { style: { display: 'flex', gap: '8px', marginTop: '8px', flexWrap: 'wrap' } }, row.map(function (b) { return h('button', { class: 'btn ' + (/\|save$/.test(b.data) ? 'gold' : 'ghost'), style: { flex: '1 1 auto', minHeight: '42px' }, onClick: function () { pressKaam(b); } }, b.text); }))); });
+          if (m.buttons && m.buttons.length && i === conv.msgs.length - 1) m.buttons.forEach(function (row) { kids2.push(h('div', { style: { display: 'flex', gap: '8px', marginTop: '8px', flexWrap: 'wrap' } }, row.map(function (b) { return h('button', { class: 'btn ' + (/\|save$/.test(b.data) ? 'gold' : 'ghost'), style: { flex: '1 1 auto', minHeight: '42px' }, onClick: function () { if (b.go) { location.hash = b.go; return; } pressKaam(b); } }, b.text); }))); });
           thread.appendChild(h('div', { class: 'bub bot' + (m.err ? ' err' : (m.ok ? ' ok' : '')) }, kids2));
         }
           // abhi ki entry galat ho gayi? yahin se wapas (sirf kuch minute tak; server hi tay karta hai)
