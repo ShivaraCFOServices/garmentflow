@@ -84,7 +84,7 @@ var Logger = { log: function (m) { console.log('[Logger]', m); } };
 var PRODUCT = {
   name: 'Shivara GarmentFlow',
   tagline: 'Har Adda Ka Hisaab, Har Piece Par Control',
-  version: '1.5.1',
+  version: '1.5.3',
   theme: { primary: '#D4A017', dark: '#14213D', accent: '#1B9AAA', mode: 'light' }
 };
 var SHOP = 'SHOP'; // holder id of the shop / godown itself
@@ -116,7 +116,7 @@ function prop_(k) { try { return PropertiesService.getScriptProperties().getProp
 var Db = (function () {
   var ss_ = null, ssId_ = '', memo_ = {};
   var CACHE_TTL = 600;
-  var CACHED = { Settings: 1, Profile: 1, Users: 1, Parties: 1, Processes: 1, GarmentTypes: 1, Designs: 1, RateCards: 1, Items: 1, Ledgers: 1, PeriodLocks: 1, DocHidden: 1, PushSubs: 1 };
+  var CACHED = { Settings: 1, Profile: 1, Users: 1, Parties: 1, Processes: 1, GarmentTypes: 1, Designs: 1, RateCards: 1, Items: 1, Ledgers: 1, PeriodLocks: 1, DocHidden: 1, PushSubs: 1, Memory: 1, SharedMemory: 1 };   // Memory / SharedMemory: har chat sandesh par padhe jaate the
 
   function ss() {
     if (ss_) return ss_;
@@ -184,6 +184,9 @@ var Db = (function () {
     if (hist_ && Archive.merges(name)) { if (!histMemo_[name]) histMemo_[name] = Archive.merge(name, rows, hist_); return histMemo_[name]; }
     return rows;
   }
+  // In do tab mein likhne ke baad isi request ki yaad (memo) waise hi theek kar di jaati hai, sirf bahar ka cache hatta hai: dobara sheet nahi padhni padti
+  var KEEPMEMO = { Memory: 1, SharedMemory: 1 };
+  function dropCache_(name) { try { CacheService.getScriptCache().remove(cacheKey_(name)); } catch (e) { } }
   function invalidate(name) { delete memo_[name]; delete histMemo_[name]; try { CacheService.getScriptCache().remove(cacheKey_(name)); } catch (e) { } }
   function clearCache() { w_('*'); memo_ = {}; try { CacheService.getScriptCache().removeAll(Object.keys(SCHEMA).map(function (n) { return cacheKey_(n); })); } catch (e) { } }
   function count(name) { return Math.max(0, sheet(name).getLastRow() - 1); }
@@ -205,7 +208,7 @@ var Db = (function () {
     var sh = sheet(name), rows = objs.map(function (o) { return objToRow_(name, o); });
     var start = sh.getLastRow() + 1;
     w_(name); sh.getRange(start, 1, rows.length, headers(name).length).setValues(cells_(rows));
-    if (memo_[name] && !CACHED[name]) { objs.forEach(function (o, i) { var c = rowToObj_(name, rows[i]); c._row = start + i; memo_[name].push(c); }); }
+    if (memo_[name] && (!CACHED[name] || KEEPMEMO[name])) { objs.forEach(function (o, i) { var c = rowToObj_(name, rows[i]); c._row = start + i; memo_[name].push(c); }); if (CACHED[name]) dropCache_(name); }
     else invalidate(name);
     return objs;
   }
@@ -217,7 +220,7 @@ var Db = (function () {
     var row = objToRow_(name, merged);
     w_(name); sheet(name).getRange(rec._row, 1, 1, h.length).setValues(cells_([row]));
     var clean = rowToObj_(name, row); clean._row = rec._row;
-    if (memo_[name] && !CACHED[name]) { var i = memo_[name].indexOf(rec); if (i >= 0) memo_[name][i] = clean; else invalidate(name); } else invalidate(name);
+    if (memo_[name] && (!CACHED[name] || KEEPMEMO[name])) { var i = memo_[name].indexOf(rec); if (i >= 0) { memo_[name][i] = clean; if (CACHED[name]) dropCache_(name); } else invalidate(name); } else invalidate(name);
     return clean;
   }
   function update(name, id, patch) { var rec = byId(name, id); if (!rec) throw new Error(name + ' record nahi mila: ' + id); return writeRow_(name, rec, patch); }
@@ -2591,8 +2594,15 @@ var Ai = (function () {
   function ready() { return Profile.on('ai') && Db.setting('ai_enabled') === 'true' && !!prop_('GEMINI_API_KEY'); }
   function model_() { return String(Db.setting('ai_model', 'gemini-3.5-flash-lite') || 'gemini-3.5-flash-lite').replace(/[^\w.\-]/g, ''); }
   /** Is mahine kis seedhi ne kitne sandesh sambhale: rule / memory / ai. */
-  function bump(kind) { try { var k = 'smart_' + kind + '_' + today_().slice(0, 7); Db.setSetting(k, num_(Db.setting(k, 0)) + 1); } catch (e) { } }
-  function usage(month) { var m = month || today_().slice(0, 7); return { month: m, rule: num_(Db.setting('smart_rule_' + m, 0)), memory: num_(Db.setting('smart_memory_' + m, 0)), ai: num_(Db.setting('smart_ai_' + m, 0)) }; }
+  // Ye ginti pehle Settings tab mein likhi jaati thi, yaani HAR chat sandesh par ek sheet-write, aur us write se poore software ka
+  // cache (Home ke ank, Settings) thanda ho jaata tha. Ab ginti script ki apni yaad (Properties) mein rehti hai: sheet ko koi haath nahi lagta.
+  function useKey_(kind, m) { return 'GFUSE_' + Db.ss().getId().slice(-12) + '_' + kind + '_' + m; }
+  function bump(kind) { try { var P = PropertiesService.getScriptProperties(), k = useKey_(kind, today_().slice(0, 7)); P.setProperty(k, String(num_(P.getProperty(k)) + 1)); } catch (e) { } }
+  function usage(month) {
+    var m = month || today_().slice(0, 7), P = null; try { P = PropertiesService.getScriptProperties(); } catch (e) { }
+    var one = function (kind) { var n = num_(Db.setting('smart_' + kind + '_' + m, 0)); try { if (P) n += num_(P.getProperty(useKey_(kind, m))); } catch (e2) { } return n; };   // purani ginti (Settings) + nayi
+    return { month: m, rule: one('rule'), memory: one('memory'), ai: one('ai') };
+  }
   /**
    * One call. parts = [{text}|{inline_data:{mime_type,data}}]. schema = JSON schema (object reply) or null (plain text).
    * Google ne JSON maangne ka tareeka badla hai (responseFormat), purana (responseMimeType) bhi kahin chalta hai: jo chale wo 6 ghante yaad.
@@ -2658,9 +2668,16 @@ var Memory = (function () {
     // Design (naam + code) aur rang: "K-101 red ke 50 pcs" jaisi baat bina adda number ke bhi samajh aaye
     try {
       Db.all('Designs').forEach(function (p) { if (String(p.active) === 'false') return; var e = { type: 'design', id: p.id, name: p.name }; add(p.name, e, true); if (p.code) add(p.code, e, true); });
-      var cols = {};
-      Db.all('Adda').forEach(function (a) { if (a.colour && a.status !== 'cancelled') cols[String(a.colour).trim()] = 1; });
-      Db.all('FinishedStock').forEach(function (r) { if (r.colour) cols[String(r.colour).trim()] = 1; });
+      // Rang ki list ke liye har sandesh par Adda + FinishedStock padhna mehenga tha ("chai 120" ko inki zaroorat hi nahi).
+      // List cache mein rehti hai aur data ke version se bandhi hai: koi bhi entry hote hi nayi banti hai.
+      var cols = {}, colKey = '', colHit = null;
+      try { colKey = 'gfcol_' + Db.ss().getId().slice(-12) + '_' + Db.version(); colHit = CacheService.getScriptCache().get(colKey); } catch (eC) { colHit = null; }
+      if (colHit) { try { JSON.parse(colHit).forEach(function (c) { cols[c] = 1; }); } catch (eJ) { colHit = null; cols = {}; } }
+      if (!colHit) {
+        Db.all('Adda').forEach(function (a) { if (a.colour && a.status !== 'cancelled') cols[String(a.colour).trim()] = 1; });
+        Db.all('FinishedStock').forEach(function (r) { if (r.colour) cols[String(r.colour).trim()] = 1; });
+        try { var cj = JSON.stringify(Object.keys(cols)); if (colKey && cj.length < 90000) CacheService.getScriptCache().put(colKey, cj, 3600); } catch (eP) { }
+      }
       Object.keys(cols).forEach(function (c) { var e = { type: 'colour', id: c, name: c }; add(c, e, true); });
       Object.keys(COLOUR_SAY).forEach(function (w) { var en = COLOUR_SAY[w], hit = Object.keys(cols).filter(function (c) { return key_(c) === en; })[0]; if (hit) add(w, { type: 'colour', id: hit, name: hit }, true); });
     } catch (eD) { }
@@ -2793,14 +2810,26 @@ var Telegram = (function () {
 
   // ----- chat ↔ shop/party map (master DB) -----
   function inMaster_(fn) { return Db.withSpreadsheet(Tenant.master(), fn); }
-  function links_(chatId) { return inMaster_(function () { return Db.all('TelegramMap').filter(function (r) { return String(r.chat_id) === String(chatId) && String(r.active) !== 'false'; }).map(strip_); }); }
+  // TelegramMap ek sandesh mein do baar padhi jaati thi (shuru mein link, aakhir mein baat-cheet ki haalat bachate waqt). Har padhna ~0.3 second:
+  // ab ek execution mein ek hi baar. Is tab mein likhna sirf saveLink_ se hota hai, wo yaad wali line bhi saath mein badal deta hai.
+  var tgRows_ = null;
+  function mapRows_() { if (!tgRows_) tgRows_ = Db.all('TelegramMap'); return tgRows_; }
+  function links_(chatId) { return inMaster_(function () { return mapRows_().filter(function (r) { return String(r.chat_id) === String(chatId) && String(r.active) !== 'false'; }).map(strip_); }); }
   function saveLink_(chatId, shop, patch) {
     return inMaster_(function () {
-      var row = Db.all('TelegramMap').filter(function (r) { return String(r.chat_id) === String(chatId) && String(r.shop) === String(shop); })[0];
-      if (row) { var h = SCHEMA.TelegramMap, merged = {}; h.forEach(function (k) { merged[k] = (k in patch) ? patch[k] : row[k]; }); Db.sheet('TelegramMap').getRange(row._row, 1, 1, h.length).setValues(Db.cells([h.map(function (k) { var v = merged[k]; return (v && typeof v === 'object') ? JSON.stringify(v) : (v === undefined ? '' : v); })])); Db.invalidate('TelegramMap'); return merged; }
+      var row = mapRows_().filter(function (r) { return String(r.chat_id) === String(chatId) && String(r.shop) === String(shop); })[0];
+      if (row) { var h = SCHEMA.TelegramMap, merged = {}; h.forEach(function (k) { merged[k] = (k in patch) ? patch[k] : row[k]; });
+        var pk = Object.keys(patch).filter(function (k) { return h.indexOf(k) >= 0; });
+        if (pk.length && pk.length <= 2) {
+          // Sirf badla hua khana likho (aam taur par sirf state_json): poori line dobara likhne se, saath saath aaye doosre sandesh ki haalat mit sakti thi
+          var shT = Db.sheet('TelegramMap');
+          pk.forEach(function (k) { var v = merged[k]; shT.getRange(row._row, h.indexOf(k) + 1, 1, 1).setValues(Db.cells([[(v && typeof v === 'object') ? JSON.stringify(v) : (v === undefined ? '' : v)]])); });
+          Db.invalidate('TelegramMap'); tgRows_ = null; return merged;
+        }
+        Db.sheet('TelegramMap').getRange(row._row, 1, 1, h.length).setValues(Db.cells([h.map(function (k) { var v = merged[k]; return (v && typeof v === 'object') ? JSON.stringify(v) : (v === undefined ? '' : v); })])); Db.invalidate('TelegramMap'); tgRows_ = null; return merged; }
       var rec = { chat_id: String(chatId), shop: shop, party_id: '', user_id: '', name: '', lang: '', state_json: '', linked_at: nowIso_(), active: true };
       Object.keys(patch).forEach(function (k) { rec[k] = patch[k]; });
-      Db.insert('TelegramMap', rec); return rec;
+      Db.insert('TelegramMap', rec); tgRows_ = null; return rec;
     });
   }
   function current_(chatId) { var c = CacheService.getScriptCache().get('gf_tgcur_' + chatId); return c === null ? null : c; }
@@ -3133,6 +3162,7 @@ var Telegram = (function () {
   }
   function webhook(e) {
     if (!ready() || String(e.parameter.k || '') !== prop_('TG_WEBHOOK_SECRET') || !prop_('TG_WEBHOOK_SECRET')) return HtmlService.createHtmlOutput('no');
+    tgRows_ = null;
     try { handle(JSON.parse(e.postData.contents)); } catch (err) { console.error('tg webhook: ' + err); }
     return HtmlService.createHtmlOutput('ok');
   }
@@ -3202,6 +3232,16 @@ var Sahayak = (function () {
   };
   function digits_(code) { return Number(String(code).replace(/\D/g, '')); }
   function addas_() { return Db.all('Adda').filter(function (a) { return a.status !== 'closed' && a.status !== 'cancelled'; }); }
+  /** Khule adda ke number. Sirf "ye ank adda ka number hai ya nahi" jaanne ke liye poora Adda tab har sandesh par padhna mehenga tha:
+   *  list cache mein rehti hai aur data ke version se bandhi hai (koi bhi entry hote hi nayi banti hai). */
+  function openAddaNos_() {
+    var key = '', hit = null;
+    try { key = 'gfadn_' + Db.ss().getId().slice(-12) + '_' + Db.version(); hit = CacheService.getScriptCache().get(key); } catch (e) { hit = null; }
+    if (hit) { try { var arr = JSON.parse(hit); if (Array.isArray(arr)) return arr; } catch (e2) { } }
+    var nos = addas_().map(function (a) { return digits_(a.code); });
+    try { var j = JSON.stringify(nos); if (key && j.length < 90000) CacheService.getScriptCache().put(key, j, 3600); } catch (e3) { }
+    return nos;
+  }
   function addaByNo_(no) { if (no === null || no === undefined || no === '') return null; return addas_().filter(function (a) { return digits_(a.code) === Number(no); })[0] || null; }
   function party_(id) { return id ? Db.byId('Parties', id) : null; }
 
@@ -3245,7 +3285,7 @@ var Sahayak = (function () {
     // "1 number salim ke paas gaya" = bheja
     if (/\s(ke paas|ke pass|ke yahan|ke yaha|के पास|के यहाँ) (gaya|gaye|gayi|chala gaya|chale gaye|pahuncha|pahunch gaya|गया|गए)\s/.test(t)) t += 'bheja ';
     var parties = sc.ents.filter(function (e) { return e.type === 'party'; }), proc = sc.ents.filter(function (e) { return e.type === 'process'; })[0], led = sc.ents.filter(function (e) { return e.type === 'ledger'; })[0];
-    var open = addas_(), isAdda = function (n) { return open.some(function (a) { return digits_(a.code) === n; }); };
+    var openNos = null, isAdda = function (n) { if (!openNos) openNos = openAddaNos_(); return openNos.indexOf(Number(n)) >= 0; };   // tabhi dekho jab sandesh mein koi ank ho
     var addaNo = null, nums = sc.nums.slice(), toks = sc.skeleton.split(' '), ni = -1, named = -1;
     toks.forEach(function (tk, k) { if (tk !== '<N>') return; ni++; if (named < 0 && k > 0 && /^(adda|lot|अड्डा|अड्डे|लॉट)$/.test(toks[k - 1])) named = ni; });
     if (named >= 0) { addaNo = nums[named]; nums.splice(named, 1); }
@@ -4520,8 +4560,10 @@ var Books = (function () {
         done++;
       } catch (e) { errors.push(tag + (e.message || e)); }
     });
-    var keys = Object.keys(memo); if (keys.length > 400) keys.slice(0, keys.length - 400).forEach(function (k) { delete memo[k]; });
-    Db.setSetting('bank_memo_json', JSON.stringify(memo));
+    // Ek cell mein 50,000 akshar se zyada nahi aata: yaad ko 300 naam aur 40,000 akshar ke andar rakho (sabse purane pehle hatte hain).
+    var keys = Object.keys(memo); if (keys.length > 300) keys.splice(0, keys.length - 300).forEach(function (k) { delete memo[k]; });
+    var mj = JSON.stringify(memo); while (mj.length > 40000 && keys.length) { delete memo[keys.shift()]; mj = JSON.stringify(memo); }
+    try { Db.setSetting('bank_memo_json', mj); } catch (eM) { console.error('bank memo: ' + eM); }   // yaad na bache to bhi entries ban chuki hain, kaam nahi rukta
     return { done: done, skipped: skipped, errors: errors };
   }
 

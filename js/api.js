@@ -119,6 +119,7 @@ window.API = (function () {
     state.user = d.user; state.settings = d.settings || {}; state.profile = d.profile || {}; state.licence = d.licence || {}; if (d.words) state.words = d.words;
     ls('user', JSON.stringify(d.user)); ls('settings', JSON.stringify(state.settings)); ls('profile', JSON.stringify(state.profile));
     if (d.user && d.user.lang) ls('lang', d.user.lang);
+    try { ls('words', d.words ? JSON.stringify(d.words) : null); } catch (e) { }
     swNote();
   }
   function login(username, password) {
@@ -127,7 +128,17 @@ window.API = (function () {
   function restore() {
     if (!state.token) return Promise.resolve(null);
     state.user = lsj('user', null);
-    return call('auth.me').then(function (d) { boot_(d); flushQueue(); return d; }).catch(function (e) { if (e.network && state.user) return state.user; logoutLocal(); return null; });
+    // Tez khulna: is phone par pehle login ho chuka hai to screen turant khul jaati hai (pichhli baar ke naam / haq se),
+    // aur login ki jaanch peechhe chalti rehti hai. Session khatam nikle to call() khud login par bhej deta hai (401).
+    var before = JSON.stringify([state.user, state.profile, lsj('words', null)]);
+    var check = call('auth.me').then(function (d) { boot_(d); flushQueue(); return d; });
+    if (state.user && state.user.id && ls('profile')) {
+      var w0 = lsj('words', null); if (w0) state.words = w0;
+      check.then(function () { if (JSON.stringify([state.user, state.profile, state.words || null]) !== before) { try { window.dispatchEvent(new Event('hashchange')); } catch (e) { } } })
+        .catch(function () { /* session khatam (401) ho to call() khud login par bhej deta hai. Net ya server ki koi aur dikkat par user ko bahar nahi nikaalna. */ });
+      return Promise.resolve(state.user);
+    }
+    return check.catch(function (e) { if (e.network && state.user) return state.user; logoutLocal(); return null; });
   }
   function refreshMe() { return call('auth.me').then(function (d) { boot_(d); return d; }); }
   function logout() { return pushState().then(function (s) { if (s === 'on') return pushOff(); }).catch(function () { }).then(function () { return call('auth.logout'); }).catch(function () { }).then(logoutLocal); }
